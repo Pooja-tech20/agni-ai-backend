@@ -50,6 +50,23 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False
     )
 
+    two_factor_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+        nullable=False,
+    )
+
+    two_factor_secret: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    two_factor_pending_secret: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
     # The organization (Client) this user belongs to
     client_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),

@@ -1326,5 +1326,7 @@ if __name__ == "__main__":
         print("Agni AI voice pipeline stopped by user.")
 
     except Exception as exc:
+        import traceback
         print()
         print(f"Voice pipeline error: {exc}")
+        traceback.print_exc()

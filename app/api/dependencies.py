@@ -22,6 +22,8 @@ from app.models.client import Client
 from app.models.roles import UserRole
 from app.models.user import User
 
+from app.models.login_session import LoginSession
+
 security = HTTPBearer(auto_error=False)
 api_key_header = APIKeyHeader(name="X-Api-Key", auto_error=False)
 
@@ -36,19 +38,70 @@ def _user_from_jwt(token: str, db: Session) -> User:
     try:
         payload = decode_access_token(token)
     except ValueError:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired access token", headers=_UNAUTH)
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Invalid or expired access token",
+            headers=_UNAUTH,
+        )
 
-    user_id = payload.get("sub")
     try:
-        user_uuid = uuid.UUID(str(user_id))
+        user_uuid = uuid.UUID(str(payload.get("sub")))
+        session_uuid = uuid.UUID(str(payload.get("sid")))
     except (ValueError, TypeError):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid access token", headers=_UNAUTH)
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Invalid or expired login session",
+            headers=_UNAUTH,
+        )
 
     user = db.query(User).filter(User.id == user_uuid).first()
-    if user is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid access token", headers=_UNAUTH)
-    return user
 
+    if user is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Invalid access token",
+            headers=_UNAUTH,
+        )
+
+    login_session = (
+        db.query(LoginSession)
+        .filter(
+            LoginSession.id == session_uuid,
+            LoginSession.user_id == user.id,
+        )
+        .first()
+    )
+
+    now = datetime.now(timezone.utc)
+
+    if login_session is None or login_session.revoked_at is not None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Login session has been revoked",
+            headers=_UNAUTH,
+        )
+
+    expires_at = login_session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if expires_at <= now:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "Login session has expired",
+            headers=_UNAUTH,
+        )
+
+    # Update last activity at most once per minute.
+    last_seen = login_session.last_seen_at
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+
+    if now - last_seen >= timedelta(minutes=1):
+        login_session.last_seen_at = now
+        db.commit()
+
+    return user
 
 def _user_from_api_key(raw: str, db: Session) -> User:
     key = db.query(ApiKey).filter(ApiKey.key_hash == hash_api_key(raw)).first()

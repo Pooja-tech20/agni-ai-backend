@@ -14,7 +14,7 @@ from app.models.user import User
 from app.schemas.platform import ApiKeyCreatedResponse, ApiKeyCreateRequest, ApiKeyResponse
 from app.services.audit import record_audit
 
-router = APIRouter(prefix="/api-keys", tags=["API Keys"])
+router = APIRouter(prefix="/api-keys", tags=["Settings"])
 org_admin = require_role(UserRole.ADMIN)
 
 KEY_PREFIX = "agni_"

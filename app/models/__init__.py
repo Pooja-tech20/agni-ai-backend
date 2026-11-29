@@ -29,6 +29,8 @@ from app.models.audit_log import AuditLog          # noqa: F401
 from app.models.call import Call          # noqa: F401
 from app.models.call_message import CallMessage  # noqa: F401
 
+from app.models.login_session import LoginSession  # noqa: F401
+
 
 __all__ = [
     "User",
@@ -52,4 +54,5 @@ __all__ = [
     "KnowledgeBase",
     "KnowledgeSource",
     "KnowledgeChunk",
+    "LoginSession",
 ]

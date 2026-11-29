@@ -15,7 +15,7 @@ from app.schemas.platform import OrgProfileResponse, OrgSelfUpdateRequest
 from app.services.audit import record_audit
 from app.services.billing import count_active_calls, rate_for
 
-router = APIRouter(prefix="/organization", tags=["Organization"])
+router = APIRouter(prefix="/organization", tags=["Settings"])
 admin_or_super = require_role(UserRole.ADMIN, UserRole.SUPERADMIN)
 
 

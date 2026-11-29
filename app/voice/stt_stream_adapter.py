@@ -47,52 +47,44 @@ class STTStreamAdapter:
         # the LiveKit audio receiving loop is not blocked by STT responses.
         self.event_queue: asyncio.Queue[dict] = asyncio.Queue()
 
-    async def connect(self) -> None:
-        """Open the WebSocket connection to the streaming STT service."""
+        self._connection_lock = asyncio.Lock()
 
+    async def connect(self) -> None:
+        """Open the STT WebSocket connection safely."""
+        async with self._connection_lock:
+            await self._connect_unlocked()
+
+
+    async def _connect_unlocked(self) -> None:
         if self.websocket is not None:
             return
 
         endpoint = self.endpoint
         token = os.getenv("STT_INTERNAL_TOKEN")
+
         if token:
             sep = "&" if "?" in endpoint else "?"
             endpoint = f"{endpoint}{sep}token={quote(token)}"
-        self.websocket = await websockets.connect(endpoint)
 
-        print(f"Connected to streaming STT: {self.endpoint}")  # token is never logged
+        websocket = await websockets.connect(
+            endpoint,
+            ping_interval=20,
+            ping_timeout=20,
+            close_timeout=10,
+        )
 
-        # Start a background task to continuously receive transcripts/events.
-        self.receive_task = asyncio.create_task(self._receive_loop())
+        self.websocket = websocket
+        self.receive_task = asyncio.create_task(
+            self._receive_loop(websocket)
+        )
 
-    async def _receive_loop(self) -> None:
-        """
-        Continuously receive JSON events from the STT server.
+        print("Connected to streaming STT.")
 
-        Examples:
-            {
-                "type": "partial",
-                "transcript": "hello"
-            }
-
-            {
-                "type": "final",
-                "transcript": "hello world"
-            }
-
-            {
-                "type": "speech_started"
-            }
-
-            {
-                "type": "utterance_end"
-            }
-        """
+    async def _receive_loop(self, websocket: Any) -> None:
+        """Continuously receive STT events."""
 
         try:
-            assert self.websocket is not None
-
-            async for message in self.websocket:
+            async for message in websocket:
                 try:
                     payload = json.loads(message)
 
@@ -100,40 +92,74 @@ class STTStreamAdapter:
                         await self.event_queue.put(payload)
 
                 except json.JSONDecodeError:
-                    print("Warning: received non-JSON message from STT service.")
+                    print("[STT] Received invalid JSON message.")
+
+            await self.event_queue.put({
+                "type": "error",
+                "message": "STT WebSocket closed by server.",
+            })
 
         except asyncio.CancelledError:
-            # Normal shutdown of the receiver task.
             raise
 
         except Exception as exc:
-            print(f"STT receive error: {exc}")
+            print(f"[STT] Receive error: {exc}")
 
-            await self.event_queue.put(
-                {
-                    "type": "error",
-                    "message": str(exc),
-                }
-            )
+            await self.event_queue.put({
+                "type": "error",
+                "message": str(exc),
+            })
+
+        finally:
+            if self.websocket is websocket:
+                self.websocket = None
 
     async def send_audio(self, audio_data: bytes) -> None:
-        """
-        Send one PCM16 audio chunk to the streaming STT service.
-
-        Important:
-            audio_data must already be:
-                - 16 kHz
-                - mono
-                - PCM16 / linear16
-        """
-
-        if self.websocket is None:
-            raise RuntimeError("STT streaming connection is not open.")
+        """Send audio and attempt one reconnection if the connection fails."""
 
         if not audio_data:
             return
 
-        await self.websocket.send(audio_data)
+        async with self._connection_lock:
+            for attempt in range(2):
+                if self.websocket is None:
+                    try:
+                        await self._connect_unlocked()
+                    except Exception as exc:
+                        print(f"[STT] Reconnection failed: {exc}")
+                        continue
+
+                websocket = self.websocket
+
+                if websocket is None:
+                    continue
+
+                try:
+                    await websocket.send(audio_data)
+                    return
+
+                except Exception as exc:
+                    print(f"[STT] Audio send failed: {exc}")
+
+                    if self.websocket is websocket:
+                        self.websocket = None
+
+                    old_receive_task = self.receive_task
+                    self.receive_task = None
+
+                    try:
+                        await websocket.close()
+                    except Exception:
+                        pass
+
+                    if old_receive_task and not old_receive_task.done():
+                        old_receive_task.cancel()
+                        try:
+                            await old_receive_task
+                        except asyncio.CancelledError:
+                            pass
+
+            print("[STT] Audio chunk dropped after reconnection attempts.")
 
     async def receive_event(self) -> dict:
         """
