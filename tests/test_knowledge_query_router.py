@@ -133,7 +133,6 @@ def test_conversation_queries(query):
         "Something else",
         "Yes",
         "No",
-        "Okay",
         "Can you explain?",
     ],
 )
@@ -184,4 +183,65 @@ def test_normalize_apostrophe():
 )
 def test_personal_statement_false_bypass(query):
     assert classify_query(query) == QueryRoute.KNOWLEDGE
+    assert should_skip_rag(query) is False
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "OK",
+        "Okay",
+        "Ok thanks",
+        "Ok thank you",
+        "OK, thank you!",
+        "Alright, thank you so much",
+        "Great, thanks",
+        "Perfect thank you",
+        "Thanks a lot",
+        "Got it, thanks",
+        "Understood, thank you",
+        "Okay thank you bye",
+        "ठीक है धन्यवाद",
+        "अच्छा शुक्रिया",
+        "ठीक आहे धन्यवाद",
+        "बरं धन्यवाद",
+        "समजलं धन्यवाद",
+        "Okay shukriya",
+        "Theek hai thanks",
+        "Okay ठीक आहे धन्यवाद",
+    ],
+)
+def test_acknowledgement_combinations(query):
+    from app.services.knowledge.query_router import (
+        should_skip_rag,
+    )
+
+    assert should_skip_rag(query) is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "OK what is the price?",
+        "Thanks tell me the refund policy",
+        "Okay how much?",
+        "OK warranty",
+        "Thanks for the registration information",
+        "OK but I need a refund",
+        "Great what documents are required",
+        "Okay is it available?",
+        "ठीक है इसकी कीमत कितनी है",
+        "धन्यवाद लेकिन रिफंड कब मिलेगा",
+        "ठीक आहे त्याची किंमत किती आहे",
+        "बरं मग वॉरंटी किती",
+        "Okay iska price kya hai",
+        "Thanks aur documents",
+        "Okay?",
+    ],
+)
+def test_acknowledgement_business_guard(query):
+    from app.services.knowledge.query_router import (
+        should_skip_rag,
+    )
+
     assert should_skip_rag(query) is False

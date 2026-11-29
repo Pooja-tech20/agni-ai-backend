@@ -303,3 +303,250 @@ def test_retrieval_failure_returns_failed_context(
     assert result.chunk_count == 0
 
     resolver.assert_called_once()
+
+
+@pytest.fixture
+def conversation_history():
+    return [
+        {
+            "role": "user",
+            "content": "Tell me about TVS Raider.",
+        },
+        {
+            "role": "assistant",
+            "content": "TVS Raider is a motorcycle.",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What is its price?",
+        "And warranty?",
+        "त्याची किंमत किती आहे?",
+        "इसकी कीमत कितनी है?",
+        "Iska price kya hai?",
+    ],
+)
+def test_contextual_keyword_retrieval(
+    mock_environment,
+    conversation_history,
+    query,
+):
+    env = mock_environment
+
+    env["translation"].return_value = "TVS Raider information"
+    env["keyword"].return_value = [MagicMock()]
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query=query,
+        conversation_history=conversation_history,
+    )
+
+    assert result.enabled is True
+    assert result.chunk_count == 1
+    assert result.failed is False
+
+    env["translation"].assert_called_once_with(
+        query,
+        conversation_history=conversation_history,
+    )
+
+    env["keyword"].assert_called_once_with(
+        db=env["db"],
+        query="TVS Raider information",
+        client_id=env["client_id"],
+        knowledge_base_ids=[env["kb_id"]],
+    )
+
+    env["semantic"].assert_not_called()
+
+
+def test_contextual_semantic_retrieval(
+    mock_environment,
+    conversation_history,
+):
+    env = mock_environment
+
+    env["translation"].return_value = "TVS Raider warranty"
+    env["keyword"].return_value = []
+    env["semantic"].return_value = [MagicMock()]
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query="And warranty?",
+        conversation_history=conversation_history,
+    )
+
+    assert result.chunk_count == 1
+
+    env["translation"].assert_called_once()
+    env["keyword"].assert_called_once()
+
+    env["semantic"].assert_called_once_with(
+        db=env["db"],
+        query="TVS Raider warranty",
+        client_id=env["client_id"],
+        knowledge_base_ids=[env["kb_id"]],
+    )
+
+
+def test_standalone_topic_change(
+    mock_environment,
+    conversation_history,
+):
+    env = mock_environment
+
+    query = "Tell me about Apache RTR 160."
+
+    env["semantic"].return_value = [MagicMock()]
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query=query,
+        conversation_history=conversation_history,
+    )
+
+    assert result.chunk_count == 1
+
+    env["translation"].assert_not_called()
+
+    assert env["semantic"].call_args.kwargs["query"] == query
+
+
+def test_conversation_memory_query_skips_rewriting(
+    mock_environment,
+    conversation_history,
+):
+    env = mock_environment
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query="What is my name?",
+        conversation_history=conversation_history,
+    )
+
+    assert result.enabled is True
+    assert result.chunk_count == 0
+
+    env["translation"].assert_not_called()
+    env["semantic"].assert_not_called()
+    env["keyword"].assert_not_called()
+
+
+def test_context_rewrite_failure(
+    mock_environment,
+    conversation_history,
+):
+    env = mock_environment
+
+    query = "त्याची किंमत किती आहे?"
+
+    env["translation"].return_value = None
+    env["semantic"].return_value = []
+    env["needs_translation"].return_value = True
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query=query,
+        conversation_history=conversation_history,
+    )
+
+    assert result.enabled is True
+    assert result.failed is False
+
+    # No duplicate translation request.
+    env["translation"].assert_called_once()
+
+    assert env["semantic"].call_args.kwargs["query"] == query
+
+    env["semantic"].assert_called_once()
+    env["keyword"].assert_called_once()
+
+
+def test_empty_contextual_results_fallback(
+    mock_environment,
+    conversation_history,
+):
+    env = mock_environment
+
+    original_query = "What is its price?"
+    rewritten_query = "TVS Raider price"
+
+    env["translation"].return_value = rewritten_query
+    env["keyword"].return_value = []
+
+    env["semantic"].side_effect = [
+        [],
+        [MagicMock()],
+    ]
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query=original_query,
+        conversation_history=conversation_history,
+    )
+
+    assert result.chunk_count == 1
+
+    env["translation"].assert_called_once()
+
+    semantic_queries = [
+        call.kwargs["query"]
+        for call in env["semantic"].call_args_list
+    ]
+
+    assert semantic_queries == [
+        rewritten_query,
+        original_query,
+    ]
+
+
+def test_no_history_skips_context_rewrite(
+    mock_environment,
+):
+    env = mock_environment
+
+    env["semantic"].return_value = [MagicMock()]
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query="What is its price?",
+        conversation_history=[],
+    )
+
+    assert result.chunk_count == 1
+
+    env["translation"].assert_not_called()
+    env["semantic"].assert_called_once()
+
+
+def test_translation_does_not_repeat_original_search(
+    mock_environment,
+):
+    env = mock_environment
+
+    env["needs_translation"].return_value = True
+    env["translation"].return_value = "registration fee"
+
+    result = voice_context.resolve_voice_context(
+        db=env["db"],
+        call_id=env["call_id"],
+        query="नोंदणी शुल्क किती आहे?",
+    )
+
+    assert result.chunk_count == 0
+
+    env["translation"].assert_called_once()
+
+    assert env["semantic"].call_count == 2
+    env["keyword"].assert_called_once()

@@ -367,6 +367,7 @@ async def process_ai_responses(
                         get_voice_knowledge_context,
                         CALL_ID,
                         transcript,
+                        conversation_history=conversation_history,
                     )
 
                     rag_latency_ms = (

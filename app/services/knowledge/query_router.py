@@ -51,6 +51,109 @@ CONVERSATION_QUERIES = frozenset({
 })
 
 
+# Complete conversational acknowledgements.
+# Only recognized combinations are allowed to bypass RAG.
+
+ACKNOWLEDGEMENT_PHRASES = (
+    # English
+    "ok",
+    "okay",
+    "alright",
+    "all right",
+    "got it",
+    "understood",
+    "i understand",
+    "i see",
+    "great",
+    "perfect",
+    "fine",
+    "sure",
+    "thank you",
+    "thanks",
+    "thank you so much",
+    "thanks a lot",
+    "many thanks",
+    "thank you very much",
+    "bye",
+    "goodbye",
+
+    # Hindi
+    "ठीक है",
+    "अच्छा",
+    "समझ गया",
+    "समझ गई",
+    "धन्यवाद",
+    "बहुत धन्यवाद",
+    "शुक्रिया",
+    "बहुत शुक्रिया",
+
+    # Marathi
+    "ठीक आहे",
+    "बरं",
+    "बरं ठीक आहे",
+    "समजलं",
+    "समजले",
+    "धन्यवाद",
+    "खूप धन्यवाद",
+    "आभारी आहे",
+    "छान",
+
+    # Hinglish
+    "theek hai",
+    "thik hai",
+    "accha",
+    "achha",
+    "samajh gaya",
+    "samajh gayi",
+    "shukriya",
+    "dhanyavaad",
+    "dhanyavad",
+)
+
+
+_ACKNOWLEDGEMENT_ALTERNATIVES = "|".join(
+    re.escape(phrase)
+    for phrase in sorted(
+        ACKNOWLEDGEMENT_PHRASES,
+        key=len,
+        reverse=True,
+    )
+)
+
+
+ACKNOWLEDGEMENT_PATTERN = re.compile(
+    rf"(?:{_ACKNOWLEDGEMENT_ALTERNATIVES})"
+    rf"(?: (?:{_ACKNOWLEDGEMENT_ALTERNATIVES}))*"
+)
+
+
+def is_conversational_acknowledgement(query: str) -> bool:
+    """Recognize complete acknowledgement-only expressions."""
+
+    if "?" in query:
+        return False
+
+    normalized = normalize_query(query)
+
+    if not normalized or len(normalized) > 150:
+        return False
+
+    normalized = re.sub(
+        r"[,.;!।]+",
+        " ",
+        normalized,
+    )
+
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        normalized,
+    ).strip()
+
+    return bool(
+        ACKNOWLEDGEMENT_PATTERN.fullmatch(normalized)
+    )
+
 # Requests about information from the current conversation.
 PERSONAL_RECALL_QUERIES = frozenset({
     # English
@@ -247,6 +350,9 @@ def classify_query(query: str) -> QueryRoute:
     normalized = normalize_query(query)
 
     if normalized in CONVERSATION_QUERIES:
+        return QueryRoute.CONVERSATION
+
+    if is_conversational_acknowledgement(query):
         return QueryRoute.CONVERSATION
 
     if normalized in PERSONAL_RECALL_QUERIES:

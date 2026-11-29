@@ -28,6 +28,9 @@ from app.services.knowledge.query_translation import (
 from app.services.knowledge.query_router import (
     should_skip_rag,
 )
+from app.services.knowledge.query_rewriter import (
+    needs_context_rewrite,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +134,8 @@ def resolve_voice_context(
     db: Session,
     call_id: uuid.UUID,
     query: str,
+    *,
+    conversation_history: list[dict[str, str]] | None = None,
 ) -> VoiceKnowledgeContext:
     """Retrieve knowledge using the call's authorized agent."""
 
@@ -181,22 +186,78 @@ def resolve_voice_context(
         "[RAG ROUTER] route=knowledge | retrieval=enabled"
     )
 
-
-
-
-    # Stage 1: Direct semantic retrieval.
-    chunks = retrieve_knowledge(
-        db=db,
-        query=query,
-        client_id=client_id,
-        knowledge_base_ids=knowledge_base_ids,
-    )
-
     search_query = query
-    retrieval_method = "semantic" if chunks else "none"
+    retrieval_method = "none"
+    chunks = []
+    rewrite_attempted = False
+    keyword_attempted = False
 
-    # Stage 2: Multilingual query rewriting.
-    if not chunks and needs_translation(query):
+    # Stage 0: Context-aware query rewriting.
+    if needs_context_rewrite(query, conversation_history):
+
+        rewrite_attempted = True
+
+        logger.info(
+            "[RAG CONTEXT] contextual rewrite requested"
+        )
+
+        rewritten_query = translate_query_to_english(
+            query,
+            conversation_history=conversation_history,
+        )
+
+        if rewritten_query:
+
+            search_query = rewritten_query
+
+            logger.info(
+                "[RAG CONTEXT] rewrite successful"
+            )
+
+            # Try local keyword retrieval first.
+            keyword_attempted = True
+
+            chunks = retrieve_by_keywords(
+                db=db,
+                query=search_query,
+                client_id=client_id,
+                knowledge_base_ids=knowledge_base_ids,
+            )
+
+            if chunks:
+                retrieval_method = "contextual_keyword"
+
+        else:
+            logger.info(
+                "[RAG CONTEXT] rewrite unavailable; "
+                "using original query"
+            )
+
+    # Stage 1: Semantic retrieval.
+    if not chunks:
+
+        chunks = retrieve_knowledge(
+            db=db,
+            query=search_query,
+            client_id=client_id,
+            knowledge_base_ids=knowledge_base_ids,
+        )
+
+        if chunks:
+
+            retrieval_method = (
+                "contextual_semantic"
+                if search_query != query
+                else "semantic"
+            )
+
+    # Stage 2: Multilingual translation fallback.
+    # Avoid a second rewriting API request in the same turn.
+    if (
+        not chunks
+        and not rewrite_attempted
+        and needs_translation(query)
+    ):
 
         translated_query = translate_query_to_english(
             query
@@ -210,7 +271,8 @@ def resolve_voice_context(
                 "Voice RAG using multilingual query fallback."
             )
 
-            # Try local keyword retrieval first.
+            keyword_attempted = True
+
             chunks = retrieve_by_keywords(
                 db=db,
                 query=search_query,
@@ -222,7 +284,7 @@ def resolve_voice_context(
                 retrieval_method = "translated_keyword"
 
             else:
-                # Use semantic retrieval when keywords fail.
+
                 chunks = retrieve_knowledge(
                     db=db,
                     query=search_query,
@@ -233,9 +295,9 @@ def resolve_voice_context(
                 if chunks:
                     retrieval_method = "translated_semantic"
 
-
-    # Stage 3: Keyword fallback.
-    if not chunks:
+    # Stage 3: Local keyword fallback.
+    # Avoid repeating an identical keyword search.
+    if not chunks and not keyword_attempted:
 
         chunks = retrieve_by_keywords(
             db=db,
@@ -246,6 +308,38 @@ def resolve_voice_context(
 
         if chunks:
             retrieval_method = "keyword"
+
+    # Stage 4: Original query fallback.
+    # A rewritten query may fail to retrieve relevant chunks.
+    if not chunks and rewrite_attempted and search_query != query:
+
+        logger.info(
+            "[RAG CONTEXT] rewritten retrieval empty; "
+            "trying original query"
+        )
+
+        chunks = retrieve_knowledge(
+            db=db,
+            query=query,
+            client_id=client_id,
+            knowledge_base_ids=knowledge_base_ids,
+        )
+
+        if chunks:
+            retrieval_method = "original_semantic_fallback"
+
+        else:
+
+            chunks = retrieve_by_keywords(
+                db=db,
+                query=query,
+                client_id=client_id,
+                knowledge_base_ids=knowledge_base_ids,
+            )
+
+            if chunks:
+                retrieval_method = "original_keyword_fallback"
+
 
     logger.info(
         "Voice RAG retrieval method: %s",
@@ -272,6 +366,8 @@ def resolve_voice_context(
 def get_voice_knowledge_context(
     call_id: str | None,
     query: str,
+    *,
+    conversation_history: list[dict[str, str]] | None = None,
 ) -> VoiceKnowledgeContext:
     """Retrieve voice knowledge using an independent DB session."""
 
@@ -287,6 +383,7 @@ def get_voice_knowledge_context(
                 db=db,
                 call_id=parsed_call_id,
                 query=query,
+                conversation_history=conversation_history,
             )
 
     except Exception:
