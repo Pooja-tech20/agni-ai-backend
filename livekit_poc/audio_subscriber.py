@@ -50,6 +50,7 @@ from app.services.call_transcript import log_message
 from app.services.knowledge.voice_context import (
     get_voice_knowledge_context,
 )
+from app.voice.conversation_memory import ConversationMemory
 from app.voice.elevenlabs_tts_provider import ElevenLabsTTSProvider
 from app.voice.livekit_audio_output import LiveKitAudioOutput
 from app.voice.openai_llm_provider import OpenAILLMProvider
@@ -283,18 +284,34 @@ async def process_ai_responses(
     queue and streams generated audio to LiveKit. Confirmed user speech
     can interrupt the active response.
     """
+    # One bounded history per response worker / voice session.
+    memory = ConversationMemory(max_turns=5, max_tokens=1000)
+
     while True:
         transcript, utterance_ready_at, last_final_at = (
             await response_queue.get()
         )
 
         llm_task: asyncio.Task | None = None
+        memory_user = ""
+        completed_memory_answer = ""
 
         try:
             transcript = transcript.strip()
 
             if not transcript:
                 continue
+
+            # Snapshot only prior processed turns, never queued utterances.
+            memory_user = transcript
+            conversation_history = memory.get_history()
+            history_turns = memory.turn_count
+            history_tokens = memory.token_count
+            print(
+                f"[MEMORY] prior_turns={history_turns} | "
+                f"messages={len(conversation_history)} | "
+                f"estimated_tokens={history_tokens}"
+            )
 
             await runtime_state.set_realtime(
                 "processing",
@@ -372,6 +389,7 @@ async def process_ai_responses(
                         knowledge_context=knowledge.context,
                         knowledge_enabled=knowledge.enabled,
                         knowledge_failed=knowledge.failed,
+                        conversation_history=conversation_history,
                     )
 
                     async with contextlib.aclosing(llm_stream):
@@ -553,6 +571,9 @@ async def process_ai_responses(
 
             playback_completed_at = time.perf_counter()
 
+            # Only retain assistant text after successful local playout.
+            completed_memory_answer = response_text
+
             await runtime_state.add_message(
                 "assistant",
                 response_text,
@@ -570,6 +591,8 @@ async def process_ai_responses(
             metrics["turns"].append(
                 {
                     "response_text": response_text,
+                    "memory_history_turns": history_turns,
+                    "memory_history_estimated_tokens": history_tokens,
                     "llm_latency_ms": (
                         (llm_completed_at - llm_started_at) * 1000
                     ),
@@ -681,8 +704,19 @@ async def process_ai_responses(
             print(f"[VOICE PIPELINE ERROR] {exc}")
 
         finally:
-            ai_speaking.clear()
-            response_queue.task_done()
+            # Commit each processed user turn once, including interrupted
+            # or failed turns. Never retain unconfirmed assistant speech.
+            try:
+                if memory_user:
+                    memory.add_turn(
+                        memory_user,
+                        completed_memory_answer,
+                    )
+            except Exception as exc:
+                print(f"[MEMORY WARNING] Could not retain turn: {exc}")
+            finally:
+                ai_speaking.clear()
+                response_queue.task_done()
 
 
 # ---------------------------------------------------------------------------

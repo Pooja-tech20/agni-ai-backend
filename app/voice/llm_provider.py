@@ -1,3 +1,4 @@
+
 """
 Agni AI - LLM Provider Interface
 
@@ -8,17 +9,17 @@ depending directly on OpenAI or another specific LLM provider.
 
 Architecture:
 
-    STT Final Transcript
+    STT Final Transcript + Conversation History
             ↓
-       LLMProvider
+        LLMProvider
             ↓
-     AI Response Text
+      AI Response Text
             ↓
-       TTSProvider
+        TTSProvider
             ↓
-         LiveKit
+          LiveKit
             ↓
-         Caller
+          Caller
 """
 
 from __future__ import annotations
@@ -42,12 +43,17 @@ class LLMProvider(ABC):
     async def stream_response(
         self,
         user_text: str,
+        *,
+        conversation_history: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[str]:
         """
         Generate an AI response as a stream of text chunks.
 
+        conversation_history contains optional previous user
+        and assistant messages from the current voice session.
+
         Streaming is preferred for the voice pipeline because
-        generated text can later be forwarded to TTS without
+        generated text can be forwarded to TTS without
         waiting for the complete response.
         """
 
@@ -58,6 +64,8 @@ class LLMProvider(ABC):
     async def generate_response(
         self,
         user_text: str,
+        *,
+        conversation_history: list[dict[str, str]] | None = None,
     ) -> str:
         """
         Generate and return the complete AI response.
@@ -68,7 +76,15 @@ class LLMProvider(ABC):
 
         chunks: list[str] = []
 
-        async for chunk in self.stream_response(user_text):
+        if conversation_history:
+            stream = self.stream_response(
+                user_text,
+                conversation_history=conversation_history,
+            )
+        else:
+            stream = self.stream_response(user_text)
+
+        async for chunk in stream:
             chunks.append(chunk)
 
         return "".join(chunks).strip()
