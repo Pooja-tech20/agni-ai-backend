@@ -4,6 +4,8 @@
 import logging
 import uuid
 from dataclasses import dataclass
+import re
+import unicodedata
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,9 +25,74 @@ from app.services.knowledge.query_translation import (
     needs_translation,
     translate_query_to_english,
 )
-
+from app.services.knowledge.query_router import (
+    should_skip_rag,
+)
 
 logger = logging.getLogger(__name__)
+
+
+GENERAL_CONVERSATION_QUERIES = frozenset({
+    # English
+    "hello",
+    "hi",
+    "hey",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "how are you",
+    "how can you help me",
+    "how may you help me",
+    "thank you",
+    "thanks",
+    "goodbye",
+    "bye",
+
+    # Hindi
+    "नमस्ते",
+    "नमस्कार",
+    "आप कैसे हैं",
+    "आप कैसी हैं",
+    "आप मेरी मदद कैसे कर सकते हैं",
+    "आप मेरी मदद कैसे कर सकती हैं",
+    "आप मेरी कैसे मदद कर सकते हैं",
+    "धन्यवाद",
+    "शुक्रिया",
+
+    # Marathi
+    "तुम्ही कसे आहात",
+    "तुम्ही कशा आहात",
+    "तुम्ही माझी कशी मदत करू शकता",
+    "तुम्ही माझी मदत कशी करू शकता",
+    "तुम्ही मला कशी मदत करू शकता",
+    "आभारी आहे",
+
+    # Hinglish
+    "aap kaise ho",
+    "aap meri help kaise kar sakte ho",
+    "aap meri help kaise kar sakti ho",
+    "aap meri madad kaise kar sakte ho",
+    "aap meri madad kaise kar sakti ho",
+})
+
+
+def is_general_conversation(query: str) -> bool:
+    """Skip RAG only for unambiguous conversational queries."""
+
+    normalized = unicodedata.normalize(
+        "NFC", query
+    ).casefold().strip()
+
+    normalized = re.sub(
+        r"[?!.,।]+$", "", normalized
+    ).strip()
+
+    normalized = re.sub(
+        r"\s+", " ", normalized
+    )
+
+    return normalized in GENERAL_CONVERSATION_QUERIES
+
 
 
 @dataclass(frozen=True)
@@ -96,6 +163,25 @@ def resolve_voice_context(
     if not knowledge_base_ids:
         return VoiceKnowledgeContext()
 
+    # Skip retrieval for recognized conversation-only requests.
+    # Preserve existing general conversation handling.
+    if is_general_conversation(query) or should_skip_rag(query):
+        logger.info(
+            "[RAG ROUTER] route=conversation | retrieval=skipped"
+        )
+
+        return VoiceKnowledgeContext(
+            enabled=True,
+            context="",
+            chunk_count=0,
+            failed=False,
+        )
+
+    logger.info(
+        "[RAG ROUTER] route=knowledge | retrieval=enabled"
+    )
+
+
 
 
     # Stage 1: Direct semantic retrieval.
@@ -124,7 +210,8 @@ def resolve_voice_context(
                 "Voice RAG using multilingual query fallback."
             )
 
-            chunks = retrieve_knowledge(
+            # Try local keyword retrieval first.
+            chunks = retrieve_by_keywords(
                 db=db,
                 query=search_query,
                 client_id=client_id,
@@ -132,7 +219,20 @@ def resolve_voice_context(
             )
 
             if chunks:
-                retrieval_method = "translated_semantic"
+                retrieval_method = "translated_keyword"
+
+            else:
+                # Use semantic retrieval when keywords fail.
+                chunks = retrieve_knowledge(
+                    db=db,
+                    query=search_query,
+                    client_id=client_id,
+                    knowledge_base_ids=knowledge_base_ids,
+                )
+
+                if chunks:
+                    retrieval_method = "translated_semantic"
+
 
     # Stage 3: Keyword fallback.
     if not chunks:
