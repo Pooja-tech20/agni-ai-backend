@@ -457,7 +457,7 @@ class DeepgramSTTService:
             self.backend = "nova"
             self.model = "nova-3"
             self.language = "multi"
-            self.language_hints = None
+            self.language_hints = ["mr", "hi", "en"]
 
     # =======================================================================
     # Public runner
@@ -1318,6 +1318,7 @@ class DeepgramSTTService:
         async with client.listen.v1.connect(
             model="nova-3",
             language=self.language,
+            language_hint=self.language_hints,
             encoding=encoding,
             sample_rate=sample_rate,
             channels=channels,
