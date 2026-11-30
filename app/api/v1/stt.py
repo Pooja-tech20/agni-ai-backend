@@ -77,6 +77,7 @@ The endpoint sends JSON events back to the client:
 from __future__ import annotations
 
 import hmac
+import inspect
 
 import asyncio
 import logging
@@ -94,6 +95,13 @@ from app.services.streaming_stt_service import (
     DeepgramSTTService,
 )
 
+# Import the module object itself so we can log where Python
+# actually loaded it from. This catches the "edited one file,
+# running another" class of bugs.
+from app.services import (
+    streaming_stt_service as _sts_module,
+)
+
 
 # ===========================================================================
 # Logging
@@ -102,6 +110,31 @@ from app.services.streaming_stt_service import (
 logger = logging.getLogger(
     "stt_api"
 )
+
+
+# ===========================================================================
+# Module-load diagnostics
+# ===========================================================================
+
+try:
+
+    logger.info(
+        "stt.py loaded; streaming_stt_service file = %s",
+        inspect.getfile(_sts_module),
+    )
+
+    logger.info(
+        "DeepgramSTTService defined at = %s",
+        inspect.getsourcefile(
+            DeepgramSTTService
+        ),
+    )
+
+except Exception:
+
+    logger.exception(
+        "Unable to resolve streaming_stt_service module path."
+    )
 
 
 # ===========================================================================
@@ -407,9 +440,63 @@ async def stt_stream(
 
     try:
 
-        stt = DeepgramSTTService(
-            samplerate=16_000,
-            language=requested_language,
+        # ---------------------------------------------------------------
+        # Construct DeepgramSTTService with unswallowable diagnostics.
+        # ---------------------------------------------------------------
+
+        logger.info(
+            "About to construct DeepgramSTTService "
+            "(requested_language=%r)",
+            requested_language,
+        )
+
+        try:
+
+            stt = DeepgramSTTService(
+                samplerate=16_000,
+                language=requested_language,
+            )
+
+        except Exception:
+
+            logger.exception(
+                "DeepgramSTTService construction FAILED"
+            )
+
+            if client_connected:
+
+                try:
+
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": (
+                                "STT initialization failed. "
+                                "Check server logs."
+                            ),
+                        }
+                    )
+
+                except Exception:
+
+                    client_connected = False
+
+            try:
+
+                await websocket.close()
+
+            except Exception:
+
+                pass
+
+            return
+
+        logger.info(
+            "DeepgramSTTService constructed: "
+            "language=%s backend=%s model=%s",
+            stt.language,
+            getattr(stt, "backend", "?"),
+            getattr(stt, "model", "?"),
         )
 
         logger.info(
@@ -417,15 +504,49 @@ async def stt_stream(
             stt.language,
         )
 
-        stt_task = asyncio.create_task(
-            stt.stream_audio_chunks(
-                audio_gen=audio_generator(),
-                on_transcript=on_transcript,
-                trailing_wait_s=2.0,
-                encoding="linear16",
-                sample_rate=16_000,
-                channels=1,
+        # ---------------------------------------------------------------
+        # Instrumented STT task wrapper so failures are never silent.
+        # ---------------------------------------------------------------
+
+        async def _run_stt() -> None:
+
+            logger.info(
+                "STT task: entering stream_audio_chunks"
             )
+
+            try:
+
+                await stt.stream_audio_chunks(
+                    audio_gen=audio_generator(),
+                    on_transcript=on_transcript,
+                    trailing_wait_s=2.0,
+                    encoding="linear16",
+                    sample_rate=16_000,
+                    channels=1,
+                )
+
+                logger.info(
+                    "STT task: stream_audio_chunks returned normally"
+                )
+
+            except asyncio.CancelledError:
+
+                logger.info(
+                    "STT task: cancelled"
+                )
+
+                raise
+
+            except Exception:
+
+                logger.exception(
+                    "STT task: crashed"
+                )
+
+                raise
+
+        stt_task = asyncio.create_task(
+            _run_stt()
         )
 
         # ---------------------------------------------------------------
@@ -452,6 +573,11 @@ async def stt_stream(
                 break
 
             if audio_chunk:
+
+                logger.info(
+                    "STT API received audio chunk: %d bytes",
+                    len(audio_chunk),
+                )
 
                 await audio_queue.put(
                     audio_chunk

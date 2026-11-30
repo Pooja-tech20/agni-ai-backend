@@ -437,7 +437,9 @@ class DeepgramSTTService:
 
             self.backend = "flux"
             self.model = "flux-general-multi"
-            self.language = "en+hi"
+            # Flux does not accept "en+hi". Use "multi" and let
+            # language_hint bias toward the expected languages.
+            self.language = "multi"
             self.language_hints = [
                 "en",
                 "hi",
@@ -448,6 +450,9 @@ class DeepgramSTTService:
             self.backend = "nova"
             self.model = "nova-3"
             self.language = "mr"
+            # Nova-3 /v1/listen only accepts language_hint when
+            # language="multi". Sending it with "mr" rejects the
+            # WebSocket handshake with HTTP 400.
             self.language_hints = None
 
         else:
@@ -743,13 +748,6 @@ class DeepgramSTTService:
 
                 # -------------------------------------------------------
                 # Helper: normalized speech start
-                #
-                # Flux StartOfTurn is the semantic speech-start signal.
-                # It may contain an empty transcript, so Agni emits
-                # speech_started immediately on StartOfTurn.
-                #
-                # A non-empty Update remains the fallback if StartOfTurn
-                # was not received.
                 # -------------------------------------------------------
 
                 async def ensure_speech_started(
@@ -790,11 +788,6 @@ class DeepgramSTTService:
                     "TurnResumed",
                 }:
 
-                    # Flux StartOfTurn itself is the semantic
-                    # turn-start signal used for barge-in.
-                    #
-                    # StartOfTurn can contain an empty transcript,
-                    # so do not discard it.
                     if event == "StartOfTurn":
 
                         await ensure_speech_started()
@@ -806,14 +799,8 @@ class DeepgramSTTService:
                         "latest_transcript"
                     ] = transcript
 
-                    # Fallback in case a non-empty Update arrives
-                    # without a prior StartOfTurn.
                     await ensure_speech_started()
 
-                    # Flux sends frequent Update messages, sometimes
-                    # with an unchanged transcript.
-                    #
-                    # Do not flood the Agni event stream with duplicates.
                     if (
                         transcript
                         == state[
@@ -1285,8 +1272,6 @@ class DeepgramSTTService:
     # Nova-3
     # =======================================================================
 
-
-
     async def _run_nova(
         self,
         audio_gen: AsyncIterator[bytes],
@@ -1299,9 +1284,14 @@ class DeepgramSTTService:
         channels: int,
     ) -> None:
         """
-        Existing Nova-3 streaming implementation.
+        Nova-3 streaming implementation.
 
-        Used for Marathi and legacy multi mode.
+        Used for Marathi and multilingual auto mode.
+
+        IMPORTANT: Nova-3 /v1/listen only accepts language_hint
+        when language="multi". Sending language_hint with any
+        other language (e.g. "mr") rejects the WebSocket
+        handshake with HTTP 400 INVALID_QUERY_PARAMETER.
         """
 
         client = AsyncDeepgramClient(
@@ -1315,19 +1305,36 @@ class DeepgramSTTService:
             "tuple",
         ]
 
+        # Build the connect kwargs conditionally so language_hint
+        # is only present when language is "multi".
+        nova_connect_kwargs = {
+            "model": "nova-3",
+            "language": self.language,
+            "encoding": encoding,
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "interim_results": True,
+            "utterance_end_ms": "1500",
+            "vad_events": True,
+            "endpointing": 500,
+            "smart_format": True,
+            "keyterm": keyterms,
+        }
+
+        if self.language == "multi" and self.language_hints:
+
+            nova_connect_kwargs["language_hint"] = (
+                self.language_hints
+            )
+
+        logger.info(
+            "Opening Nova-3 connection (language=%s, hints=%s).",
+            self.language,
+            nova_connect_kwargs.get("language_hint"),
+        )
+
         async with client.listen.v1.connect(
-            model="nova-3",
-            language=self.language,
-            language_hint=self.language_hints,
-            encoding=encoding,
-            sample_rate=sample_rate,
-            channels=channels,
-            interim_results=True,
-            utterance_end_ms="1500",
-            vad_events=True,
-            endpointing=500,
-            smart_format=True,
-            keyterm=keyterms,
+            **nova_connect_kwargs
         ) as connection:
 
             last_audio_sent_ts: (
