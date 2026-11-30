@@ -56,7 +56,7 @@ def translate_query_to_english(
         for message in (conversation_history or [])
         if message.get("role") in {"user", "assistant"}
         and message.get("content", "").strip()
-    ][-10:]
+    ]
 
     instructions = (
         "Convert the latest user question into one concise, "

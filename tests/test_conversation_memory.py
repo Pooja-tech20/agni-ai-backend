@@ -230,3 +230,188 @@ def test_invalid_configuration(max_turns, max_tokens):
             max_turns=max_turns,
             max_tokens=max_tokens,
         )
+
+
+@pytest.mark.parametrize("turns", [10, 20, 50])
+def test_full_session_retention(turns):
+
+    memory = ConversationMemory()
+
+    for i in range(turns):
+        memory.add_turn(
+            f"Question {i}",
+            f"Answer {i}",
+        )
+
+    assert memory.total_turn_count == turns
+    assert len(memory.get_full_history()) == turns * 2
+
+    assert memory.get_full_history()[0]["content"] == (
+        "Question 0"
+    )
+
+
+def test_complete_context_when_budget_allows():
+
+    memory = ConversationMemory(
+        max_tokens=2000,
+    )
+
+    for i in range(20):
+        memory.add_turn(
+            f"Question {i}",
+            f"Answer {i}",
+        )
+
+    assert memory.turn_count == 20
+    assert memory.get_history() == memory.get_full_history()
+
+
+def test_old_information_retrieval():
+
+    memory = ConversationMemory(
+        max_tokens=300,
+        recent_turns=3,
+    )
+
+    memory.add_turn(
+        "My name is Rahul.",
+        "Nice to meet you, Rahul.",
+    )
+
+    for i in range(50):
+        memory.add_turn(
+            f"Question about product number {i}",
+            f"Information about product number {i}",
+        )
+
+    history = memory.get_history(
+        query="What is my name?"
+    )
+
+    assert any(
+        message["content"] == "My name is Rahul."
+        for message in history
+    )
+
+    assert memory.total_turn_count == 51
+
+    assert memory.get_context_stats(
+        query="What is my name?"
+    )["selected_tokens"] <= 300
+
+
+def test_old_multilingual_information():
+
+    memory = ConversationMemory(
+        max_tokens=300,
+        recent_turns=3,
+    )
+
+    memory.add_turn(
+        "माझं नाव राहुल आहे.",
+        "नमस्कार राहुल.",
+    )
+
+    for i in range(30):
+        memory.add_turn(
+            f"Question about product {i}",
+            f"Product information {i}",
+        )
+
+    history = memory.get_history(
+        query="माझं नाव काय आहे?"
+    )
+
+    assert any(
+        message["content"] == "माझं नाव राहुल आहे."
+        for message in history
+    )
+
+
+def test_complete_history_survives_context_limit():
+
+    memory = ConversationMemory(
+        max_turns=5,
+        max_tokens=1000,
+    )
+
+    for i in range(20):
+        memory.add_turn(
+            f"Question {i}",
+            f"Answer {i}",
+        )
+
+    assert memory.turn_count == 5
+    assert memory.total_turn_count == 20
+
+    assert len(memory.get_full_history()) == 40
+
+
+def test_interrupted_full_history():
+
+    memory = ConversationMemory()
+
+    memory.add_turn(
+        "Tell me about refunds.",
+        "Unfinished assistant answer",
+        interrupted=True,
+    )
+
+    assert memory.get_full_history() == [
+        {
+            "role": "user",
+            "content": "Tell me about refunds.",
+        }
+    ]
+
+
+def test_clear_complete_history():
+
+    memory = ConversationMemory()
+
+    memory.add_turn("Hello", "Hi")
+    memory.clear()
+
+    assert memory.total_turn_count == 0
+    assert memory.total_token_count == 0
+    assert memory.get_full_history() == []
+    assert memory.get_history() == []
+
+@pytest.mark.parametrize("turns", [50, 100, 200])
+def test_long_session_memory(turns):
+
+    memory = ConversationMemory(
+        max_turns=None,
+        max_tokens=4000,
+        recent_turns=10,
+    )
+
+    memory.add_turn(
+        "My name is Rahul and my budget is 90000 rupees.",
+        "I understand your requirements.",
+    )
+
+    for i in range(turns):
+        memory.add_turn(
+            f"Tell me about product number {i}.",
+            f"Here are the available product details for item {i}.",
+        )
+
+    assert memory.total_turn_count == turns + 1
+
+    for query in [
+        "What is my name?",
+        "What is my budget?",
+    ]:
+        history = memory.get_history(query=query)
+
+        assert any(
+            message["content"] ==
+            "My name is Rahul and my budget is 90000 rupees."
+            for message in history
+        )
+
+        stats = memory.get_context_stats(query=query)
+
+        assert stats["selected_tokens"] <= 4000

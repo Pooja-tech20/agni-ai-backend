@@ -284,8 +284,12 @@ async def process_ai_responses(
     queue and streams generated audio to LiveKit. Confirmed user speech
     can interrupt the active response.
     """
-    # One bounded history per response worker / voice session.
-    memory = ConversationMemory(max_turns=5, max_tokens=1000)
+    # Full-session history with bounded response context.
+    memory = ConversationMemory(
+        max_turns=None,
+        max_tokens=4000,
+        recent_turns=10,
+    )
 
     while True:
         transcript, utterance_ready_at, last_final_at = (
@@ -304,13 +308,24 @@ async def process_ai_responses(
 
             # Snapshot only prior processed turns, never queued utterances.
             memory_user = transcript
-            conversation_history = memory.get_history()
-            history_turns = memory.turn_count
-            history_tokens = memory.token_count
+
+            conversation_history = memory.get_history(
+                query=transcript,
+            )
+
+            memory_stats = memory.get_context_stats(
+                query=transcript,
+            )
+
+            history_turns = memory_stats["selected_turns"]
+            history_tokens = memory_stats["selected_tokens"]
+
             print(
-                f"[MEMORY] prior_turns={history_turns} | "
+                f"[MEMORY] total_turns={memory_stats['total_turns']} | "
+                f"selected_turns={history_turns} | "
                 f"messages={len(conversation_history)} | "
-                f"estimated_tokens={history_tokens}"
+                f"estimated_tokens={history_tokens} | "
+                f"total_history_tokens={memory_stats['total_tokens']}"
             )
 
             await runtime_state.set_realtime(

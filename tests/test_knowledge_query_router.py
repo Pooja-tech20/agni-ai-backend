@@ -245,3 +245,94 @@ def test_acknowledgement_business_guard(query):
     )
 
     assert should_skip_rag(query) is False
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "त्यासाठी किती पैसे द्यावे लागतील?",
+        "यासाठी कोणते documents लागतील?",
+        "त्यापैकी कोणती चांगली आहे?",
+        "त्यामुळे काय फायदा होईल?",
+        "उससे कितना फायदा होगा?",
+        "इससे क्या फायदा होगा?",
+        "Usse kitna fayda hoga?",
+        "Isse kya benefit milega?",
+    ],
+)
+def test_extended_multilingual_context_references(query):
+
+    from app.services.knowledge.query_rewriter import (
+        needs_context_rewrite,
+    )
+
+    history = [
+        {
+            "role": "user",
+            "content": "Tell me about TVS Raider.",
+        },
+        {
+            "role": "assistant",
+            "content": "TVS Raider is a motorcycle.",
+        },
+    ]
+
+    assert needs_context_rewrite(query, history) is True
+    assert needs_context_rewrite(query, []) is False
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Hello. How are you?",
+        "Hi, how are you?",
+        "What is my budget?",
+        "What budget did I mention?",
+        "What budget did I mention earlier?",
+        "What is my name now?",
+        "My budget is 90,000 rupees.",
+        "My budget is 75000.",
+        "I live in Nashik.",
+        "Actually, my name is Amit, not Rahul.",
+        "Actually, my name is अमित, not Rahul.",
+        "What is my name and what is my budget?",
+        "माझं नाव काय आहे आणि माझं बजेट किती आहे",
+        "माझं बजेट किती आहे?",
+        "मेरा बजट कितना है?",
+        "मैंने आपको कितना बजट बताया था?",
+        "Mera budget kitna hai?",
+        "Which city do I live in?",
+    ],
+)
+def test_extended_personal_conversation_routing(query):
+
+    from app.services.knowledge.query_router import (
+        should_skip_rag,
+    )
+
+    assert should_skip_rag(query) is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Hello, what is the registration fee?",
+        "How are you processing my refund?",
+        "What products are available within my budget?",
+        "My budget is 90000, what bike should I buy?",
+        "My name is Rahul and I need a loan.",
+        "My name is incorrect in the registration document.",
+        "Actually, my name is Amit, not Rahul. Change my account.",
+        "I live in Nashik and need customer service.",
+        "माझं बजेट 90000 आहे कोणती गाडी मिळेल?",
+        "मेरा बजट 90000 है कौन सी बाइक मिलेगी?",
+        "What is my remaining loan amount?",
+        "How can I update my name in your records?",
+    ],
+)
+def test_personal_business_queries_retain_rag(query):
+
+    from app.services.knowledge.query_router import (
+        should_skip_rag,
+    )
+
+    assert should_skip_rag(query) is False
