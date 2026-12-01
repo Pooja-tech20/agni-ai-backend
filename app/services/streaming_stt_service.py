@@ -1321,16 +1321,9 @@ class DeepgramSTTService:
             "keyterm": keyterms,
         }
 
-        if self.language == "multi" and self.language_hints:
-
-            nova_connect_kwargs["language_hint"] = (
-                self.language_hints
-            )
-
         logger.info(
-            "Opening Nova-3 connection (language=%s, hints=%s).",
+            "Opening Nova-3 connection (language=%s).",
             self.language,
-            nova_connect_kwargs.get("language_hint"),
         )
 
         async with client.listen.v1.connect(
