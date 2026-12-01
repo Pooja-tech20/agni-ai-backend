@@ -1,5 +1,5 @@
 
-"""Voice preview generation and caching."""
+"""Multilingual voice preview generation and caching."""
 
 from __future__ import annotations
 
@@ -18,11 +18,33 @@ from app.voice.voice_registry import VoiceProfile
 
 CACHE_DIR = Path("uploads/voice_previews")
 
-PREVIEW_TEXT = (
-    "Hello! Welcome to Jeeva AI. "
-    "I am your AI voice assistant. "
-    "How can I help you today?"
-)
+PREVIEW_TEXTS = {
+    "english": (
+        "Hello! Welcome to Jeeva AI. "
+        "I am your AI voice assistant. "
+        "How can I help you today?"
+    ),
+    "hindi": (
+        "नमस्ते! जीवा एआई में आपका स्वागत है। "
+        "मैं आपकी एआई वॉइस असिस्टेंट हूँ। "
+        "बताइए, आज मैं आपकी क्या मदद करूँ?"
+    ),
+    "marathi": (
+        "नमस्कार! जीवा एआयमध्ये तुमचे स्वागत आहे. "
+        "मी तुमची एआय व्हॉइस असिस्टंट आहे. "
+        "सांगा, आज मी तुम्हाला काय मदत करू?"
+    ),
+    "hinglish": (
+        "Hello! Jeeva AI में आपका स्वागत है। "
+        "मैं आपकी AI voice assistant हूँ। "
+        "बताइए, आज मैं आपकी कैसे help करूँ?"
+    ),
+}
+
+# Retain the original English sample for backward compatibility.
+PREVIEW_TEXT = PREVIEW_TEXTS["english"]
+
+SUPPORTED_PREVIEW_LANGUAGES = frozenset(PREVIEW_TEXTS)
 
 PREVIEW_TIMEOUT = 30
 MAX_PCM_BYTES = 16_000 * 2 * 30
@@ -30,13 +52,16 @@ MAX_PCM_BYTES = 16_000 * 2 * 30
 _preview_lock = asyncio.Lock()
 
 
-def _cache_path(provider: ElevenLabsTTSProvider) -> Path:
+def _cache_path(
+    provider: ElevenLabsTTSProvider,
+    language: str = "english",
+) -> Path:
     config = json.dumps(
         {
             "voice": provider.voice_id,
             "model": provider.model_id,
             "format": provider.output_format,
-            "text": PREVIEW_TEXT,
+            "text": PREVIEW_TEXTS[language],
         },
         sort_keys=True,
     )
@@ -65,10 +90,13 @@ def _pcm_to_wav(pcm_audio: bytes) -> bytes:
 
 async def _generate_audio(
     provider: ElevenLabsTTSProvider,
+    language: str = "english",
 ) -> bytes:
     pcm_audio = bytearray()
 
-    async for chunk in provider.synthesize(PREVIEW_TEXT):
+    async for chunk in provider.synthesize(
+        PREVIEW_TEXTS[language]
+    ):
         if (
             chunk.sample_rate != 16_000
             or chunk.channels != 1
@@ -108,7 +136,20 @@ def _save_cache(path: Path, audio: bytes) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-async def get_voice_preview(voice: VoiceProfile) -> bytes:
+async def get_voice_preview(
+    voice: VoiceProfile,
+    language: str = "english",
+) -> bytes:
+    language = language.strip().lower()
+
+    if language not in SUPPORTED_PREVIEW_LANGUAGES:
+        raise ValueError("Unsupported preview language.")
+
+    if language not in voice.languages:
+        raise ValueError(
+            "Selected voice does not support this language."
+        )
+
     if voice.provider != "elevenlabs":
         raise ValueError("Unsupported voice provider.")
 
@@ -119,14 +160,14 @@ async def get_voice_preview(voice: VoiceProfile) -> bytes:
         voice_id=voice.provider_voice_id,
     )
 
-    cache_path = _cache_path(provider)
+    cache_path = _cache_path(provider, language)
 
     async with _preview_lock:
         if cache_path.is_file():
             return cache_path.read_bytes()
 
         audio = await asyncio.wait_for(
-            _generate_audio(provider),
+            _generate_audio(provider, language),
             timeout=PREVIEW_TIMEOUT,
         )
 

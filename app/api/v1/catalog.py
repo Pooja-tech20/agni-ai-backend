@@ -29,6 +29,7 @@ from app.services.agent_session_manager import (
 
 from app.services.voice_preview import (
     get_voice_preview,
+    SUPPORTED_PREVIEW_LANGUAGES,
 )
 
 from app.voice.voice_registry import (
@@ -383,7 +384,7 @@ async def get_catalog() -> CatalogResponse:
 
 # ---------------------------------------------------------------------------
 # NEW: Voice Preview API
-# GET /api/v1/catalog/voices/{voice_id}/preview
+# GET /api/v1/catalog/voices/{voice_id}/preview?language=english
 #
 # Generates a short sample using the selected voice.
 # Returns browser-compatible WAV audio.
@@ -416,6 +417,9 @@ async def get_catalog() -> CatalogResponse:
         404: {
             "description": "Voice not available"
         },
+        422: {
+            "description": "Unsupported preview language"
+        },
         502: {
             "description": "Preview generation failed"
         },
@@ -426,6 +430,7 @@ async def get_catalog() -> CatalogResponse:
 )
 async def preview_voice(
     voice_id: str,
+    language: str = "english",
     current_user: User = Depends(
         require_role(
             UserRole.ADMIN,
@@ -444,9 +449,30 @@ async def preview_voice(
             detail="Voice not available.",
         )
 
+    # Normalize and validate the requested preview language.
+    language = language.strip().lower()
+
+    if language not in SUPPORTED_PREVIEW_LANGUAGES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Unsupported preview language. "
+                "Choose english, hindi, marathi or hinglish."
+            ),
+        )
+
+    if language not in voice.languages:
+        raise HTTPException(
+            status_code=422,
+            detail="Selected voice does not support this language.",
+        )
+
     # Generate preview audio or reuse cached WAV.
     try:
-        audio = await get_voice_preview(voice)
+        audio = await get_voice_preview(
+            voice,
+            language=language,
+        )
 
     except TimeoutError:
         raise HTTPException(
