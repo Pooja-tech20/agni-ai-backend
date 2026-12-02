@@ -1320,6 +1320,14 @@ class DeepgramSTTService:
             "smart_format": True,
             "keyterm": keyterms,
         }
+        
+        if (
+            self.language == "multi"
+            and self.language_hints
+        ):
+            nova_connect_kwargs["language_hint"] = (
+                self.language_hints
+            )
 
         logger.info(
             "Opening Nova-3 connection (language=%s).",
@@ -1414,6 +1422,15 @@ class DeepgramSTTService:
                         )
                         or ""
                     ).strip()
+                    
+                    languages = list(
+                        getattr(
+                            alternatives[0],
+                            "languages",
+                            [],
+                        )
+                        or []
+                    )
 
                     if not transcript:
                         return
@@ -1485,6 +1502,7 @@ class DeepgramSTTService:
                             "language_mode": (
                                 self.language_mode
                             ),
+                            "languages": languages,
                             "stt_backend": "nova",
                             "model": "nova-3",
                         },
@@ -1688,22 +1706,66 @@ class DeepgramSTTService:
                 connection.start_listening()
             )
 
+            audio_task = asyncio.create_task(
+                audio_gen.__anext__()
+            )
+
             try:
 
-                async for chunk in audio_gen:
+                while True:
 
-                    if not chunk:
-                        continue
-
-                    last_audio_sent_ts = (
-                        time.time()
+                    done, _ = await asyncio.wait(
+                        {audio_task},
+                        timeout=5.0,
                     )
 
-                    await connection.send_media(
-                        chunk
+                    # Keep Deepgram alive during silence.
+                    if not done:
+
+                        try:
+
+                            await connection.send_keep_alive()
+
+                        except Exception:
+
+                            logger.exception(
+                                "Deepgram KeepAlive failed."
+                            )
+
+                            break
+
+                        continue
+
+                    try:
+
+                        chunk = audio_task.result()
+
+                    except StopAsyncIteration:
+
+                        break
+
+                    if chunk:
+
+                        last_audio_sent_ts = time.time()
+
+                        await connection.send_media(
+                            chunk
+                        )
+
+                    audio_task = asyncio.create_task(
+                        audio_gen.__anext__()
                     )
 
             finally:
+
+                if not audio_task.done():
+
+                    audio_task.cancel()
+
+                    await asyncio.gather(
+                        audio_task,
+                        return_exceptions=True,
+                    )
 
                 try:
 

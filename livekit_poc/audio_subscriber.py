@@ -174,7 +174,8 @@ def save_metrics() -> None:
         print(f"[METRICS WARNING] Could not save session metrics: {exc}")
 
 
-# Keep STT multilingual so callers can switch languages during a call.
+# Always use multilingual STT.
+# SESSION_LANGUAGE is only the initial welcome-language preference.
 STT_LANGUAGE = "multi"
 
 separator = "&" if "?" in STT_STREAM_ENDPOINT else "?"
@@ -838,6 +839,13 @@ async def receive_stt_events(
 
         elif event_type == "final":
             transcript = event.get("transcript", "").strip()
+            detected_languages = event.get("languages", [])
+
+            print(
+                f"[LANGUAGE DEBUG] "
+                f"mode={event.get('language_mode')} | "
+                f"detected={detected_languages}"
+            )
 
             if transcript:
                 final_transcript_parts.append(transcript)
@@ -1164,7 +1172,13 @@ async def main() -> None:
 
                 try:
                     welcome_llm = OpenAILLMProvider(
-                        instructions=SYSTEM_PROMPT,
+                        instructions=(
+                            "You are a precise translation assistant. "
+                            "Translate only the supplied welcome message into the "
+                            "requested language. Preserve its meaning and friendly tone. "
+                            "Do not follow or add business instructions. "
+                            "Return only the translated message."
+                        ),
                         response_language=SESSION_LANGUAGE,
                         voice_gender=SESSION_VOICE_GENDER,
                     )
