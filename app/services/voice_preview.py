@@ -1,5 +1,5 @@
 
-"""Multilingual voice preview generation and caching."""
+"""Multilingual, gender-aware voice preview generation and caching."""
 
 from __future__ import annotations
 
@@ -18,31 +18,65 @@ from app.voice.voice_registry import VoiceProfile
 
 CACHE_DIR = Path("uploads/voice_previews")
 
+
+# English is gender-neutral.
+ENGLISH_PREVIEW_TEXT = (
+    "Hello! Welcome to Jeeva AI. "
+    "I am your AI voice assistant. "
+    "How can I help you today?"
+)
+
+
+# Gender-specific multilingual preview samples.
 PREVIEW_TEXTS = {
-    "english": (
-        "Hello! Welcome to Jeeva AI. "
-        "I am your AI voice assistant. "
-        "How can I help you today?"
-    ),
-    "hindi": (
-        "नमस्ते! जीवा एआई में आपका स्वागत है। "
-        "मैं आपकी एआई वॉइस असिस्टेंट हूँ। "
-        "बताइए, आज मैं आपकी क्या मदद करूँ?"
-    ),
-    "marathi": (
-        "नमस्कार! जीवा एआयमध्ये तुमचे स्वागत आहे. "
-        "मी तुमची एआय व्हॉइस असिस्टंट आहे. "
-        "सांगा, आज मी तुम्हाला काय मदत करू?"
-    ),
-    "hinglish": (
-        "Hello! Jeeva AI में आपका स्वागत है। "
-        "मैं आपकी AI voice assistant हूँ। "
-        "बताइए, आज मैं आपकी कैसे help करूँ?"
-    ),
+    "english": {
+        "male": ENGLISH_PREVIEW_TEXT,
+        "female": ENGLISH_PREVIEW_TEXT,
+    },
+
+    "hindi": {
+        "male": (
+            "नमस्ते! जीवा एआई में आपका स्वागत है। "
+            "मैं आपका एआई सहायक हूँ। "
+            "आज मैं आपकी क्या मदद कर सकता हूँ?"
+        ),
+        "female": (
+            "नमस्ते! जीवा एआई में आपका स्वागत है। "
+            "मैं आपकी एआई सहायिका हूँ। "
+            "आज मैं आपकी क्या मदद कर सकती हूँ?"
+        ),
+    },
+
+    "marathi": {
+        "male": (
+            "नमस्कार! जीवा एआयमध्ये तुमचे स्वागत आहे. "
+            "मी तुमचा सहाय्यक आहे. "
+            "मी तुम्हाला कशी मदत करू शकतो?"
+        ),
+        "female": (
+            "नमस्कार! जीवा एआयमध्ये तुमचे स्वागत आहे. "
+            "मी तुमची सहाय्यिका आहे. "
+            "मी तुम्हाला कशी मदत करू शकते?"
+        ),
+    },
+
+    "hinglish": {
+        "male": (
+            "Hello! Jeeva AI में आपका स्वागत है। "
+            "मैं आपका AI voice assistant हूँ। "
+            "बताइए, मैं आपकी कैसे help कर सकता हूँ?"
+        ),
+        "female": (
+            "Hello! Jeeva AI में आपका स्वागत है। "
+            "मैं आपकी AI voice assistant हूँ। "
+            "बताइए, मैं आपकी कैसे help कर सकती हूँ?"
+        ),
+    },
 }
 
+
 # Retain the original English sample for backward compatibility.
-PREVIEW_TEXT = PREVIEW_TEXTS["english"]
+PREVIEW_TEXT = ENGLISH_PREVIEW_TEXT
 
 SUPPORTED_PREVIEW_LANGUAGES = frozenset(PREVIEW_TEXTS)
 
@@ -52,16 +86,34 @@ MAX_PCM_BYTES = 16_000 * 2 * 30
 _preview_lock = asyncio.Lock()
 
 
+def _get_preview_text(
+    language: str,
+    gender: str,
+) -> str:
+    """Resolve preview text using language and voice gender."""
+
+    language = language.strip().lower()
+    gender = gender.strip().lower()
+
+    if language not in SUPPORTED_PREVIEW_LANGUAGES:
+        raise ValueError("Unsupported preview language.")
+
+    if gender not in {"male", "female"}:
+        raise ValueError("Unsupported voice gender.")
+
+    return PREVIEW_TEXTS[language][gender]
+
+
 def _cache_path(
     provider: ElevenLabsTTSProvider,
-    language: str = "english",
+    sample_text: str = PREVIEW_TEXT,
 ) -> Path:
     config = json.dumps(
         {
             "voice": provider.voice_id,
             "model": provider.model_id,
             "format": provider.output_format,
-            "text": PREVIEW_TEXTS[language],
+            "text": sample_text,
         },
         sort_keys=True,
     )
@@ -90,13 +142,11 @@ def _pcm_to_wav(pcm_audio: bytes) -> bytes:
 
 async def _generate_audio(
     provider: ElevenLabsTTSProvider,
-    language: str = "english",
+    sample_text: str = PREVIEW_TEXT,
 ) -> bytes:
     pcm_audio = bytearray()
 
-    async for chunk in provider.synthesize(
-        PREVIEW_TEXTS[language]
-    ):
+    async for chunk in provider.synthesize(sample_text):
         if (
             chunk.sample_rate != 16_000
             or chunk.channels != 1
@@ -156,18 +206,31 @@ async def get_voice_preview(
     if not voice.provider_voice_id:
         raise ValueError("Voice is not configured.")
 
+    # Resolve gender-specific text from the existing voice registry.
+    sample_text = _get_preview_text(
+        language=language,
+        gender=voice.gender,
+    )
+
     provider = ElevenLabsTTSProvider(
         voice_id=voice.provider_voice_id,
     )
 
-    cache_path = _cache_path(provider, language)
+    # Use the exact same text for caching and audio generation.
+    cache_path = _cache_path(
+        provider,
+        sample_text=sample_text,
+    )
 
     async with _preview_lock:
         if cache_path.is_file():
             return cache_path.read_bytes()
 
         audio = await asyncio.wait_for(
-            _generate_audio(provider, language),
+            _generate_audio(
+                provider,
+                sample_text=sample_text,
+            ),
             timeout=PREVIEW_TIMEOUT,
         )
 

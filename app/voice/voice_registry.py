@@ -111,7 +111,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "riya": VoiceProfile(
         id="riya",
-        name="Riya Rao",
+        name="Rashmika",
         gender="female",
         accent="indian",
         accent_label="Indian",
@@ -122,7 +122,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "monika": VoiceProfile(
         id="monika",
-        name="Monika",
+        name="Shraddha",
         gender="female",
         accent="indian",
         accent_label="Indian",
@@ -133,7 +133,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "muskaan": VoiceProfile(
         id="muskaan",
-        name="Muskaan",
+        name="Tamanna",
         gender="female",
         accent="indian",
         accent_label="Indian",
@@ -144,7 +144,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "anika": VoiceProfile(
         id="anika",
-        name="Anika",
+        name="Kiara",
         gender="female",
         accent="indian",
         accent_label="Indian",
@@ -155,7 +155,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "kalyani": VoiceProfile(
         id="kalyani",
-        name="Kalyani",
+        name="Natasha",
         gender="female",
         accent="indian",
         accent_label="Indian",
@@ -166,7 +166,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "mugdha": VoiceProfile(
         id="mugdha",
-        name="Mugdha",
+        name="Alia",
         gender="female",
         accent="indian",
         accent_label="Indian",
@@ -181,7 +181,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "raju": VoiceProfile(
         id="raju",
-        name="Raju",
+        name="Varun",
         gender="male",
         accent="indian",
         accent_label="Indian",
@@ -192,7 +192,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "bunty": VoiceProfile(
         id="bunty",
-        name="Bunty",
+        name="Kabir",
         gender="male",
         accent="indian",
         accent_label="Indian",
@@ -203,7 +203,7 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "vinayak": VoiceProfile(
         id="vinayak",
-        name="Vinayak",
+        name="Sidharth",
         gender="male",
         accent="indian",
         accent_label="Indian",
@@ -214,13 +214,131 @@ VOICE_PROFILES: dict[str, VoiceProfile] = {
 
     "shrey": VoiceProfile(
         id="shrey",
-        name="Shrey",
+        name="Kartik",
         gender="male",
         accent="indian",
         accent_label="Indian",
         languages=MULTILINGUAL_VOICE_LANGUAGES,
         provider="elevenlabs",
         provider_voice_env="ELEVENLABS_VOICE_ID_SHREY",
+    ),
+
+        # -----------------------------------------------------------------------
+    # Additional female voices
+    # -----------------------------------------------------------------------
+
+    "roopa": VoiceProfile(
+        id="roopa",
+        name="Riya",
+        gender="female",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_ROOPA",
+    ),
+
+    "trisha": VoiceProfile(
+        id="trisha",
+        name="Kriti",
+        gender="female",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_TRISHA",
+    ),
+
+    "sia": VoiceProfile(
+        id="sia",
+        name="Disha",
+        gender="female",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_SIA",
+    ),
+
+    "tara": VoiceProfile(
+        id="tara",
+        name="Sara",
+        gender="female",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_TARA",
+    ),
+
+    "katie": VoiceProfile(
+        id="katie",
+        name="Niharika",
+        gender="female",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_KATIE",
+    ),
+
+    "prajakta": VoiceProfile(
+        id="prajakta",
+        name="Prajakta",
+        gender="female",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_PRAJAKTA",
+    ),
+
+    # -----------------------------------------------------------------------
+    # Additional male voices
+    # -----------------------------------------------------------------------
+
+    "swapnil": VoiceProfile(
+        id="swapnil",
+        name="Ranveer",
+        gender="male",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_SWAPNIL",
+    ),
+
+    "sampat": VoiceProfile(
+        id="sampat",
+        name="karan",
+        gender="male",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_SAMPAT",
+    ),
+
+    "rahul": VoiceProfile(
+        id="rahul",
+        name="Ashish",
+        gender="male",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_RAHUL",
+    ),
+
+    "viraj": VoiceProfile(
+        id="viraj",
+        name="Vicky",
+        gender="male",
+        accent="indian",
+        accent_label="Indian",
+        languages=MULTILINGUAL_VOICE_LANGUAGES,
+        provider="elevenlabs",
+        provider_voice_env="ELEVENLABS_VOICE_ID_VIRAJ",
     ),
 }
 
