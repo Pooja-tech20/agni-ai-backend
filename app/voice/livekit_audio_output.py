@@ -7,13 +7,57 @@ processing is performed by one FFmpeg process per response, not per chunk.
 
 from __future__ import annotations
 
+import array
 import asyncio
+import logging
 import math
 import shutil
 
 from livekit import rtc
 
 from app.voice.tts_provider import TTSAudioChunk
+
+
+logger = logging.getLogger(__name__)
+
+
+def _crossfade_loop_pcm(
+    pcm: bytes,
+    *,
+    sample_rate: int,
+    channels: int,
+    crossfade_ms: int = 100,
+) -> bytes:
+    """Blend the end of a PCM asset into its beginning for seamless looping."""
+    if not pcm or sample_rate <= 0 or channels <= 0 or crossfade_ms <= 0:
+        return pcm
+    if len(pcm) % (2 * channels):
+        raise ValueError("Background PCM is not aligned to complete samples")
+
+    samples = array.array("h")
+    samples.frombytes(pcm)
+    total_frames = len(samples) // channels
+    fade_frames = min(sample_rate * crossfade_ms // 1000, total_frames // 4)
+    if fade_frames < 2:
+        return pcm
+
+    fade_values = fade_frames * channels
+    tail_start = len(samples) - fade_values
+    blended = array.array("h")
+    for frame_index in range(fade_frames):
+        fade_in = frame_index / (fade_frames - 1)
+        fade_out = 1.0 - fade_in
+        base = frame_index * channels
+        tail_base = tail_start + base
+        for channel in range(channels):
+            value = (
+                samples[tail_base + channel] * fade_out
+                + samples[base + channel] * fade_in
+            )
+            blended.append(max(-32768, min(32767, round(value))))
+
+    # Store the overlapped tail/head once, then continue after the head overlap.
+    return (blended + samples[fade_values:tail_start]).tobytes()
 
 
 class LiveKitAudioOutput:
@@ -25,6 +69,8 @@ class LiveKitAudioOutput:
         channels: int = 1,
         speech_speed: float = 1.0,
         ffmpeg_path: str | None = None,
+        background_pcm: bytes | None = None,
+        background_frame_ms: int = 20,
     ) -> None:
         self.sample_rate = sample_rate
         self.channels = channels
@@ -61,11 +107,182 @@ class LiveKitAudioOutput:
         self._tempo_reader_task: asyncio.Task[None] | None = None
         self._processor_aborted = False
 
+        self._background_pcm: bytes | None = None
+        self._background_offset = 0
+        self._background_frame_ms = background_frame_ms
+        self._background_frame_bytes = (
+            self.sample_rate * background_frame_ms // 1000 * self.channels * 2
+        )
+        self._speech_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
+        self._mixer_pending = bytearray()
+        self._mixer_task: asyncio.Task[None] | None = None
+        self._mixer_drain_requested = asyncio.Event()
+        self._mixer_paused = asyncio.Event()
+        self._mixer_resume = asyncio.Event()
+        self._mixer_closed = False
+
+        if background_frame_ms <= 0 or self._background_frame_bytes <= 0:
+            raise ValueError("background_frame_ms must produce a positive audio frame")
+        if background_pcm is not None:
+            self.set_background_audio(background_pcm)
+
+    def set_background_audio(self, pcm: bytes) -> None:
+        """Enable background mixing before the LiveKit output track is published."""
+        if self._mixer_task is not None:
+            raise RuntimeError("Background audio cannot be changed after publishing")
+        if (
+            not pcm
+            or len(pcm) % (2 * self.channels)
+            or len(pcm) < self._background_frame_bytes
+        ):
+            raise ValueError(
+                "Background audio must contain at least one aligned mixer frame "
+                "of 16-bit PCM samples"
+            )
+        self._background_pcm = _crossfade_loop_pcm(
+            bytes(pcm),
+            sample_rate=self.sample_rate,
+            channels=self.channels,
+            crossfade_ms=100,
+        )
+        self._background_offset = 0
+
     async def publish(
         self,
         participant: rtc.LocalParticipant,
     ) -> rtc.LocalTrackPublication:
-        return await participant.publish_track(self.audio_track)
+        publication = await participant.publish_track(self.audio_track)
+        if self._background_pcm is not None:
+            self._mixer_closed = False
+            self._mixer_task = asyncio.create_task(
+                self._run_background_mixer(),
+                name="agni-background-audio-mixer",
+            )
+            self._mixer_task.add_done_callback(self._on_mixer_done)
+            logger.info("Background sound mixer started on voice-output track")
+        return publication
+
+    def _on_mixer_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled() or self._mixer_closed:
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "Background sound mixer stopped unexpectedly",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+        else:
+            logger.error("Background sound mixer exited unexpectedly")
+
+    def _clear_speech_queue(self) -> None:
+        while True:
+            try:
+                self._speech_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self._mixer_pending.clear()
+
+    async def _capture_mixed_frame(self, speech: bytes) -> None:
+        if self._background_pcm is None:
+            return
+
+        frame_bytes = self._background_frame_bytes
+        start = self._background_offset
+        end = start + frame_bytes
+        if end <= len(self._background_pcm):
+            background = self._background_pcm[start:end]
+            self._background_offset = end
+            if self._background_offset == len(self._background_pcm):
+                self._background_offset = 0
+        else:
+            tail = self._background_pcm[start:]
+            head_size = frame_bytes - len(tail)
+            background = tail + self._background_pcm[:head_size]
+            self._background_offset = head_size
+
+        if len(speech) < frame_bytes:
+            speech += b"\x00" * (frame_bytes - len(speech))
+        elif len(speech) > frame_bytes:
+            raise ValueError("Mixer speech frame exceeds configured frame size")
+
+        background_samples = array.array("h")
+        background_samples.frombytes(background)
+        speech_samples = array.array("h")
+        speech_samples.frombytes(speech)
+
+        speech_peak = max((abs(sample) for sample in speech_samples), default=0)
+        background_duck = 0.25 if speech_peak > 600 else 1.0
+
+        mixed = array.array("h")
+        for bg_sample, speech_sample in zip(background_samples, speech_samples):
+            mixed_sample = round(bg_sample * background_duck) + speech_sample
+            mixed.append(max(-32768, min(32767, mixed_sample)))
+
+        frame = rtc.AudioFrame(
+            data=mixed.tobytes(),
+            sample_rate=self.sample_rate,
+            num_channels=self.channels,
+            samples_per_channel=frame_bytes // (2 * self.channels),
+        )
+        await self.audio_source.capture_frame(frame)
+
+    async def _run_background_mixer(self) -> None:
+        """Continuously publish ambience and mix speech into the same audio track."""
+        frame_bytes = self._background_frame_bytes
+        frame_seconds = self._background_frame_ms / 1000
+        loop = asyncio.get_running_loop()
+        next_frame_at = loop.time()
+
+        while not self._mixer_closed:
+            if (
+                self._mixer_drain_requested.is_set()
+                and not self._mixer_pending
+                and self._speech_queue.empty()
+            ):
+                self._mixer_paused.set()
+                await self._mixer_resume.wait()
+                self._mixer_resume.clear()
+                self._mixer_paused.clear()
+                continue
+
+            # Emit ambience on schedule even when no speech is queued. Waiting
+            # here and sleeping below doubled idle frame spacing to ~40 ms.
+            if len(self._mixer_pending) < frame_bytes:
+                try:
+                    self._mixer_pending.extend(self._speech_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    pass
+
+            if self._hard_interrupted:
+                self._clear_speech_queue()
+
+            speech = bytes(self._mixer_pending[:frame_bytes])
+            del self._mixer_pending[:frame_bytes]
+
+            await self._capture_mixed_frame(speech)
+
+            # Pace against a monotonic deadline so event-loop delays do not
+            # accumulate into progressively larger gaps between frames.
+            next_frame_at += frame_seconds
+            delay = next_frame_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            else:
+                # Avoid a burst of catch-up frames after a missed deadline.
+                next_frame_at = loop.time()
+
+    async def _drain_mixed_playout(self) -> None:
+        """Pause ambience only while the queued speech audio drains."""
+        if self._mixer_task is None:
+            return
+        self._mixer_drain_requested.set()
+        try:
+            await self._mixer_paused.wait()
+            await self.audio_source.wait_for_playout()
+        finally:
+            self._mixer_drain_requested.clear()
+            self._mixer_paused.clear()
+            self._mixer_resume.set()
 
     def begin_response(self) -> None:
         """Allow audio from a new response after any prior interruption."""
@@ -77,6 +294,17 @@ class LiveKitAudioOutput:
 
         if len(data) % (2 * self.channels):
             raise ValueError("Processed PCM data is not aligned to complete audio samples")
+
+        if self._mixer_task is not None:
+            if self._mixer_task.done():
+                error = self._mixer_task.exception()
+                if error is not None:
+                    raise RuntimeError("Background audio mixer failed") from error
+                raise RuntimeError("Background audio mixer is not running")
+            await self._speech_queue.put(data)
+            if self._hard_interrupted:
+                self._clear_speech_queue()
+            return
 
         frame = rtc.AudioFrame(
             data=data,
@@ -268,12 +496,16 @@ class LiveKitAudioOutput:
                     )
 
         if not self._hard_interrupted:
-            await self.audio_source.wait_for_playout()
+            if self._mixer_task is not None:
+                await self._drain_mixed_playout()
+            else:
+                await self.audio_source.wait_for_playout()
 
     def interrupt(self) -> None:
         """Immediately discard queued audio and terminate response processing."""
         self._hard_interrupted = True
         self._processor_aborted = True
+        self._clear_speech_queue()
         self.audio_source.clear_queue()
 
         process = self._tempo_process
@@ -290,6 +522,12 @@ class LiveKitAudioOutput:
     async def close(self) -> None:
         """Stop processing and release the LiveKit audio source."""
         self._hard_interrupted = True
+        self._mixer_closed = True
+        self._clear_speech_queue()
+        if self._mixer_task is not None:
+            self._mixer_task.cancel()
+            await asyncio.gather(self._mixer_task, return_exceptions=True)
+            self._mixer_task = None
         await self._cleanup_tempo_process(abort=True)
 
         if self._capture_tasks:

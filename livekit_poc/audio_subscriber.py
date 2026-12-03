@@ -65,6 +65,10 @@ from app.voice.stt_stream_adapter import STTStreamAdapter
 logger = logging.getLogger(__name__)
 
 
+# Background sound is a per-session setting supplied by AgentSessionManager.
+# Capture it before loading .env.local so a machine-wide dotenv value can never
+# turn ambience on for sessions whose selected value is "none".
+_SESSION_BACKGROUND_SOUND_ENV = os.environ.get("AGNI_SESSION_BACKGROUND_SOUND", "none")
 load_dotenv(".env.local", override=False)
 
 
@@ -165,9 +169,17 @@ if not 0.0 <= SESSION_INTERRUPTION_SENSITIVITY <= 1.0:
         "AGNI_SESSION_INTERRUPTION_SENSITIVITY must be between 0.0 and 1.0"
     )
 
-SESSION_BACKGROUND_SOUND = os.getenv("AGNI_SESSION_BACKGROUND_SOUND", "none").strip().lower()
+SESSION_BACKGROUND_SOUND = (
+    _SESSION_BACKGROUND_SOUND_ENV or "none"
+).strip().lower() or "none"
 if SESSION_BACKGROUND_SOUND not in {"none", "office", "restaurant", "cafe", "street"}:
     raise RuntimeError("Unsupported AGNI_SESSION_BACKGROUND_SOUND")
+
+logger.info(
+    "Worker background sound selection: session_id=%s preset=%s",
+    os.getenv("AGNI_SESSION_ID", "unknown"),
+    SESSION_BACKGROUND_SOUND,
+)
 
 SESSION_REMINDER_ENABLED = os.getenv("AGNI_SESSION_REMINDER_ENABLED", "false").lower() == "true"
 SESSION_REMINDER_MESSAGE = (
@@ -1347,15 +1359,17 @@ async def main() -> None:
 
         print("Connected to LiveKit.")
 
-        if SESSION_BACKGROUND_SOUND != "none":
-            ambience = LiveKitAmbience(SESSION_BACKGROUND_SOUND)
-            ambience_sid = await ambience.start(room.local_participant)
-            print(
-                f"Background sound '{SESSION_BACKGROUND_SOUND}' published "
-                f"(track: {ambience_sid})."
-            )
+        if SESSION_BACKGROUND_SOUND == "none":
+            # Do not load an asset, configure the mixer, or publish ambience.
+            print("Background sound disabled (preset=none).")
         else:
-            print("Background sound disabled.")
+            ambience = LiveKitAmbience(SESSION_BACKGROUND_SOUND)
+            background_pcm = ambience.load_pcm()
+            audio_output.set_background_audio(background_pcm)
+            print(
+                f"Background sound '{SESSION_BACKGROUND_SOUND}' loaded "
+                f"from '{ambience.asset_path}' for voice-output mixing."
+            )
         print(f"Room: {room.name}")
         print(
             "Participant: "

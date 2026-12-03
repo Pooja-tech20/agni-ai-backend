@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -23,6 +24,9 @@ from livekit import api
 
 from app.voice.voice_registry import get_voice_profile
 from app.services.call_heartbeat import record_worker_heartbeat
+
+
+logger = logging.getLogger(__name__)
 
 
 load_dotenv(".env.local", override=True)
@@ -421,6 +425,13 @@ class AgentSessionManager:
                 "AGNI_SESSION_RUNTIME_FILE": str(runtime_file),
                 "PYTHONUNBUFFERED": "1",
             }
+        )
+
+        logger.info(
+            "Launching voice worker: session_id=%s agent_identity=%s background_sound=%s",
+            session_id,
+            agent_identity,
+            process_env["AGNI_SESSION_BACKGROUND_SOUND"],
         )
 
         # Remove stale files before starting a new worker.

@@ -1,4 +1,4 @@
-﻿
+
 """Authenticated LiveKit session API backed by Agent and Call records."""
 
 from __future__ import annotations
@@ -360,10 +360,22 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
             )
             interruption_sensitivity = 0.5
 
-        background_sound = str(speech_settings.get("background_sound") or "none").strip().lower()
+        raw_background_sound = speech_settings.get("background_sound", "none")
+        background_sound = str(raw_background_sound or "none").strip().lower() or "none"
         if background_sound not in {"none", "office", "restaurant", "cafe", "street"}:
-            logger.warning("Unsupported background sound %r for agent %s; disabling", background_sound, agent.id)
+            logger.warning(
+                "Unsupported background sound %r for agent %s; disabling",
+                background_sound,
+                agent.id,
+            )
             background_sound = "none"
+
+        logger.info(
+            "Resolved agent background sound: agent_id=%s call_id=%s preset=%s",
+            agent.id,
+            call.id,
+            background_sound,
+        )
 
         reminder_settings = speech_settings.get("reminder_message") or {}
         if not isinstance(reminder_settings, dict):
