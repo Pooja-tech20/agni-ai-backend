@@ -2,6 +2,8 @@
 
 import os
 
+from app import db
+
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import functools
@@ -19,7 +21,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401 - register all ORM models
-from app.core.security import create_access_token, hash_password
+from app.core.security import hash_password
+from tests.helpers.auth import attach_login_session, access_token_for_user
 from app.db.session import Base, get_db
 from app.main import app
 from app.models.agent import Agent
@@ -81,6 +84,9 @@ def env():
 
     user_a = make_user("analysis-a@example.test", org_a)
     user_b = make_user("analysis-b@example.test", org_b)
+    
+    attach_login_session(db, user_a)
+    attach_login_session(db, user_b)
 
     agent = Agent(
         name="Sales Bot",
@@ -147,7 +153,7 @@ def env():
     app.dependency_overrides[get_db] = override_get_db
 
     def auth_header(user):
-        token = create_access_token(str(user.id), user.role)
+        token = access_token_for_user(user)
         return {"Authorization": f"Bearer {token}"}
 
     client = TestClient(app)

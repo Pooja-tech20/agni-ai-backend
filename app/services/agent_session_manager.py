@@ -244,6 +244,14 @@ class AgentSessionManager:
         welcome_message: str | None = None,
         voice_id: str | None = None,
         call_id: str | None = None,
+        speech_speed: float = 1.0,
+        interruption_sensitivity: float = 0.5,
+        background_sound: str = "none",
+        reminder_enabled: bool = False,
+        reminder_message: str = "",
+        reminder_max_reminders: int = 0,
+        reminder_interval_seconds: int = 30,
+        functions: list[dict[str, Any]] | None = None,
     ) -> tuple[AgentSession, str]:
         """Validate settings, start one worker and return its token."""
 
@@ -254,6 +262,39 @@ class AgentSessionManager:
                 "Unsupported language. "
                 "Use auto, english, hindi, hinglish, or marathi."
             )
+
+        try:
+            speech_speed = float(speech_speed)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("speech_speed must be between 0.5 and 2.0") from exc
+
+        if not 0.5 <= speech_speed <= 2.0:
+            raise ValueError("speech_speed must be between 0.5 and 2.0")
+
+        try:
+            interruption_sensitivity = float(interruption_sensitivity)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "interruption_sensitivity must be between 0.0 and 1.0"
+            ) from exc
+
+        if not 0.0 <= interruption_sensitivity <= 1.0:
+            raise ValueError(
+                "interruption_sensitivity must be between 0.0 and 1.0"
+            )
+
+        background_sound = (background_sound or "none").strip().lower()
+        if background_sound not in {"none", "office", "restaurant", "cafe", "street"}:
+            raise ValueError("Unsupported background_sound")
+
+        reminder_max_reminders = int(reminder_max_reminders)
+        reminder_interval_seconds = int(reminder_interval_seconds)
+        if not 0 <= reminder_max_reminders <= 20:
+            raise ValueError("reminder_max_reminders must be between 0 and 20")
+        if not 1 <= reminder_interval_seconds <= 3600:
+            raise ValueError("reminder_interval_seconds must be between 1 and 3600")
+        reminder_message = (reminder_message or "").strip()
+        reminder_enabled = bool(reminder_enabled and reminder_message and reminder_max_reminders > 0)
 
         # Resolve the public voice ID to its private provider voice ID.
         selected_voice_id: str | None = None
@@ -340,7 +381,17 @@ class AgentSessionManager:
                 "AGNI_SESSION_WELCOME_MESSAGE": welcome_message or "",
                 "AGNI_SESSION_VOICE_ID": provider_voice_id or "",
                 "AGNI_SESSION_VOICE_GENDER": selected_voice_gender or "",
+                "AGNI_SESSION_SPEECH_SPEED": f"{speech_speed:.2f}",
+                "AGNI_SESSION_INTERRUPTION_SENSITIVITY": (
+                    f"{interruption_sensitivity:.2f}"
+                ),
+                "AGNI_SESSION_BACKGROUND_SOUND": background_sound,
+                "AGNI_SESSION_REMINDER_ENABLED": str(reminder_enabled).lower(),
+                "AGNI_SESSION_REMINDER_MESSAGE": reminder_message,
+                "AGNI_SESSION_REMINDER_MAX": str(reminder_max_reminders),
+                "AGNI_SESSION_REMINDER_INTERVAL": str(reminder_interval_seconds),
                 "AGNI_SESSION_CALL_ID": call_id or "",
+                "AGNI_SESSION_FUNCTIONS": json.dumps(functions or [], separators=(",", ":")),
                 "AGNI_SESSION_ID": session_id,
                 "AGNI_SESSION_READY_FILE": str(ready_file),
                 "AGNI_SESSION_RUNTIME_FILE": str(runtime_file),

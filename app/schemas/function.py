@@ -3,6 +3,7 @@
 # import uuid
 # from datetime import datetime
 # from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -174,6 +175,7 @@ import re
 import uuid
 from datetime import datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     BaseModel,
@@ -238,11 +240,25 @@ class EndCallConfig(_Config):
 
 class TransferSchedule(_Config):
 
-    timezone: str | None = None
+    timezone: str = "UTC"
+    start_time: str
+    end_time: str
 
-    start_time: str | None = None
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("timezone must be a valid IANA timezone") from exc
+        return value
 
-    end_time: str | None = None
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _clock_time(cls, value: str) -> str:
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            raise ValueError("time must use HH:MM (24-hour) format")
+        return value
 
 
 class TransferCallConfig(_Config):
@@ -429,6 +445,7 @@ class WebhookConfig(_Config):
     retries: int = Field(
         default=0,
         ge=0,
+        le=5,
     )
 
     @model_validator(mode="after")

@@ -77,7 +77,11 @@ class FunctionItem(_S):
         if self.type == "ivr_press_digit" and "digit" in cfg:
             cfg["digits"] = str(cfg.pop("digit"))
         if self.type == "transfer_call" and isinstance(cfg.get("phone_number"), str):
-            cfg["phone_number"] = re.sub(r"[\s\-()]", "", cfg["phone_number"])
+            phone = re.sub(r"[\s\-()]", "", cfg["phone_number"])
+            if phone and not phone.startswith("+"):
+                country_code = re.sub(r"[^+0-9]", "", str(cfg.get("country_code") or "+91"))
+                phone = f"{country_code}{phone}"
+            cfg["phone_number"] = phone
         if self.type == "custom_function" and not cfg.get("parameters"):
             cfg.pop("parameters", None)  # use the empty JSON Schema default
         return cfg

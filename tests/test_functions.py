@@ -12,7 +12,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
-from app.core.security import create_access_token, hash_password
+from app.core.security import hash_password
+from tests.helpers.auth import access_token_for_user, attach_login_session
 from app.core.url_safety import check_public_http_url
 from app.db.session import Base, get_db
 from app.main import app
@@ -74,6 +75,9 @@ def env():
 
     ua, ub, member = mk("a@x.com", org_a), mk("b@x.com", org_b), mk("m@x.com", org_a, role="user")
     db.commit()
+    for user in (ua, ub, member):
+        attach_login_session(db, user)
+    db.commit()
 
     def override():
         d = Session()
@@ -83,7 +87,7 @@ def env():
             d.close()
 
     app.dependency_overrides[get_db] = override
-    hdr = lambda u: {"Authorization": f"Bearer {create_access_token(str(u.id), u.role)}"}
+    hdr = lambda u: {"Authorization": f"Bearer {access_token_for_user(u)}"}
     yield dict(db=db, c=TestClient(app), A=hdr(ua), B=hdr(ub), M=hdr(member), org_a=org_a)
     app.dependency_overrides.clear()
     db.close()
@@ -213,7 +217,7 @@ def test_update_keeps_masked_secret_and_blocks_type_change(env):
     env["db"].refresh(stored)
     assert stored.config["headers"]["Authorization"] == "Bearer NEWSECRET9999"
     # masked value for a header that was never stored
-    cfg["headers"] = {"X-New": "ΓÇóΓÇóΓÇóΓÇó1234"}
+    cfg["headers"] = {"X-New": "••••1234"}
     assert c.patch(f"/api/v1/functions/{fid}", headers=env["A"], json={"config": cfg}).status_code == 422
     # forbidden / invalid changes
     assert c.patch(f"/api/v1/functions/{fid}", headers=env["A"], json={"type": "end_call"}).status_code == 422

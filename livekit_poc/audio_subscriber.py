@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import tempfile
 import time
@@ -53,9 +54,14 @@ from app.services.knowledge.voice_context import (
 from app.voice.conversation_memory import ConversationMemory
 from app.voice.elevenlabs_tts_provider import ElevenLabsTTSProvider
 from app.voice.livekit_audio_output import LiveKitAudioOutput
+from app.voice.livekit_ambience import LiveKitAmbience
 from app.voice.openai_llm_provider import OpenAILLMProvider
+from app.voice.function_runtime import close_livekit_room, execute_agent_function
 from app.voice.session_runtime_state import SessionRuntimeState
 from app.voice.stt_stream_adapter import STTStreamAdapter
+
+
+logger = logging.getLogger(__name__)
 
 
 load_dotenv(".env.local", override=False)
@@ -130,11 +136,55 @@ WELCOME_MESSAGE = os.getenv("AGNI_SESSION_WELCOME_MESSAGE") or None
 SESSION_VOICE_ID = os.getenv("AGNI_SESSION_VOICE_ID") or None
 SESSION_VOICE_GENDER = os.getenv("AGNI_SESSION_VOICE_GENDER") or None
 
+try:
+    SESSION_SPEECH_SPEED = float(
+        os.getenv("AGNI_SESSION_SPEECH_SPEED", "1.0")
+    )
+except ValueError as exc:
+    raise RuntimeError("Invalid AGNI_SESSION_SPEECH_SPEED") from exc
+
+if not 0.5 <= SESSION_SPEECH_SPEED <= 2.0:
+    raise RuntimeError(
+        "AGNI_SESSION_SPEECH_SPEED must be between 0.5 and 2.0"
+    )
+
+try:
+    SESSION_INTERRUPTION_SENSITIVITY = float(
+        os.getenv("AGNI_SESSION_INTERRUPTION_SENSITIVITY", "0.5")
+    )
+except ValueError as exc:
+    raise RuntimeError(
+        "Invalid AGNI_SESSION_INTERRUPTION_SENSITIVITY"
+    ) from exc
+
+if not 0.0 <= SESSION_INTERRUPTION_SENSITIVITY <= 1.0:
+    raise RuntimeError(
+        "AGNI_SESSION_INTERRUPTION_SENSITIVITY must be between 0.0 and 1.0"
+    )
+
+SESSION_BACKGROUND_SOUND = os.getenv("AGNI_SESSION_BACKGROUND_SOUND", "none").strip().lower()
+if SESSION_BACKGROUND_SOUND not in {"none", "office", "restaurant", "cafe", "street"}:
+    raise RuntimeError("Unsupported AGNI_SESSION_BACKGROUND_SOUND")
+
+SESSION_REMINDER_ENABLED = os.getenv("AGNI_SESSION_REMINDER_ENABLED", "false").lower() == "true"
+SESSION_REMINDER_MESSAGE = (
+    os.getenv("AGNI_SESSION_REMINDER_MESSAGE", "").strip()
+    or "Are you still there? I'm here if you need any help."
+)
+SESSION_REMINDER_MAX = max(0, min(20, int(os.getenv("AGNI_SESSION_REMINDER_MAX", "0"))))
+SESSION_REMINDER_INTERVAL = max(1, min(3600, int(os.getenv("AGNI_SESSION_REMINDER_INTERVAL", "30"))))
+
 SESSION_READY_FILE = os.getenv("AGNI_SESSION_READY_FILE")
 SESSION_RUNTIME_FILE = os.getenv("AGNI_SESSION_RUNTIME_FILE")
 
 SESSION_ID = os.getenv("AGNI_SESSION_ID")
 CALL_ID = os.getenv("AGNI_SESSION_CALL_ID")
+try:
+    SESSION_FUNCTIONS = json.loads(os.getenv("AGNI_SESSION_FUNCTIONS", "[]"))
+    if not isinstance(SESSION_FUNCTIONS, list):
+        SESSION_FUNCTIONS = []
+except (TypeError, json.JSONDecodeError):
+    SESSION_FUNCTIONS = []
 
 METRICS_DIR = (
     Path(tempfile.gettempdir())
@@ -371,6 +421,26 @@ async def process_ai_responses(
 
             response_chunks: list[str] = []
             text_queue: asyncio.Queue[str | None] = asyncio.Queue()
+            end_call_requested = asyncio.Event()
+
+            async def finish_requested_end_call() -> bool:
+                """Close every participant after the final response has finished."""
+                if not end_call_requested.is_set():
+                    return False
+                try:
+                    await close_livekit_room(ROOM_NAME)
+                except Exception:
+                    logger.exception(
+                        "End Call was requested but LiveKit room deletion failed"
+                    )
+                    # Do not leave the worker publishing audio after a failed
+                    # room-delete request. The frontend can also observe that
+                    # the agent participant has disconnected.
+                    try:
+                        await room.disconnect()
+                    except Exception:
+                        logger.exception("Could not disconnect the agent participant")
+                return True
 
             async def produce_llm_text() -> None:
                 nonlocal first_llm_chunk_at
@@ -401,12 +471,28 @@ async def process_ai_responses(
                     if interrupt_event.is_set():
                         return
 
+                    async def run_agent_function(name: str, args: dict) -> dict:
+                        result = await execute_agent_function(
+                            name, args, functions=SESSION_FUNCTIONS, room=room, room_name=ROOM_NAME
+                        )
+                        if result.get("ok") and result.get("end_call_after_response"):
+                            logger.info(
+                                "End Call function %s executed for room %s; "
+                                "waiting for final audio before deleting the room",
+                                name,
+                                ROOM_NAME,
+                            )
+                            end_call_requested.set()
+                        return result
+
                     llm_stream = llm_provider.stream_response(
                         transcript,
                         knowledge_context=knowledge.context,
                         knowledge_enabled=knowledge.enabled,
                         knowledge_failed=knowledge.failed,
                         conversation_history=conversation_history,
+                        functions=SESSION_FUNCTIONS,
+                        function_executor=run_agent_function,
                     )
 
                     async with contextlib.aclosing(llm_stream):
@@ -510,6 +596,11 @@ async def process_ai_responses(
                     print()
                     print("[BARGE-IN] Current AI response cancelled.")
 
+                    # Once End Call has executed, do not let a simultaneous
+                    # barge-in skip the room teardown.
+                    if await finish_requested_end_call():
+                        break
+
                     partial_response = "".join(response_chunks).strip()
 
                     if partial_response:
@@ -527,8 +618,18 @@ async def process_ai_responses(
                     return_exceptions=True,
                 )
 
-                # Surface any actual TTS error.
-                await tts_task
+                # Surface TTS errors normally. If End Call was already
+                # requested, a failed goodbye must not leave the caller stuck
+                # in an otherwise completed session.
+                try:
+                    await tts_task
+                except Exception:
+                    if not end_call_requested.is_set():
+                        raise
+                    logger.exception(
+                        "TTS failed while speaking the End Call response; "
+                        "continuing with call teardown"
+                    )
 
                 tts_generation_completed_at = time.perf_counter()
 
@@ -547,12 +648,22 @@ async def process_ai_responses(
             # Confirm LLM completion
             # -----------------------------------------------------------
 
-            await llm_task
+            try:
+                await llm_task
+            except Exception:
+                if not end_call_requested.is_set():
+                    raise
+                logger.exception(
+                    "LLM continuation failed after End Call execution; "
+                    "continuing with call teardown"
+                )
             llm_task = None
 
             if interrupt_event.is_set():
                 print()
                 print("[BARGE-IN] Current AI response cancelled.")
+                if await finish_requested_end_call():
+                    break
                 continue
 
             if llm_completed_at is None:
@@ -562,6 +673,11 @@ async def process_ai_responses(
 
             if not response_text:
                 print("LLM returned an empty response.")
+                # Important: an End Call tool can complete without the model
+                # emitting any assistant text. Never continue the turn loop
+                # before honoring that deferred teardown signal.
+                if await finish_requested_end_call():
+                    break
                 continue
 
             print()
@@ -573,7 +689,18 @@ async def process_ai_responses(
             # Wait for LiveKit playback to finish
             # -----------------------------------------------------------
 
-            await audio_output.wait_for_playout()
+            try:
+                await audio_output.wait_for_playout()
+            except Exception:
+                if not end_call_requested.is_set():
+                    raise
+                logger.exception(
+                    "Audio playout failed after End Call execution; "
+                    "continuing with call teardown"
+                )
+
+            if await finish_requested_end_call():
+                break
 
             if interrupt_event.is_set():
                 await runtime_state.add_message(
@@ -740,6 +867,26 @@ async def process_ai_responses(
 # STT event handling
 # ---------------------------------------------------------------------------
 
+def should_interrupt_from_transcript(
+    transcript: str,
+    sensitivity: float,
+) -> bool:
+    """Apply the configured sensitivity to transcript-based barge-in.
+
+    The slider is intentionally inverse: minimum interrupts immediately,
+    balanced requires a normal recognised phrase, maximum disables barge-in.
+    """
+    text = transcript.strip()
+    if not text:
+        return False
+
+    if sensitivity >= 0.95:
+        return False
+    # 0.0 => very short recognition; 0.5 => normal phrase; 0.9 => longer phrase.
+    minimum_characters = max(2, round(2 + (6 * sensitivity)))
+    return len(text) >= minimum_characters
+
+
 async def receive_stt_events(
     stt_adapter: STTStreamAdapter,
     response_queue: asyncio.Queue[
@@ -750,6 +897,8 @@ async def receive_stt_events(
     audio_output: LiveKitAudioOutput,
     runtime_state: SessionRuntimeState,
     room: rtc.Room,
+    interruption_sensitivity: float = 0.5,
+    last_activity: list[float] | None = None,
 ) -> None:
     """
     Receive normalized STT events and dispatch completed user turns.
@@ -763,7 +912,11 @@ async def receive_stt_events(
     turn_dispatched = False
 
     def request_barge_in(reason: str) -> None:
-        if not ai_speaking.is_set() or interrupt_event.is_set():
+        if (
+            not ai_speaking.is_set()
+            or interrupt_event.is_set()
+            or interruption_sensitivity >= 0.95
+        ):
             return
 
         metrics["interruptions"] += 1
@@ -830,8 +983,16 @@ async def receive_stt_events(
 
         if event_type == "partial":
             transcript = event.get("transcript", "").strip()
+            if transcript and last_activity is not None:
+                last_activity[0] = time.monotonic()
 
-            if transcript and ai_speaking.is_set():
+            if (
+                ai_speaking.is_set()
+                and should_interrupt_from_transcript(
+                    transcript,
+                    interruption_sensitivity,
+                )
+            ):
                 request_barge_in("partial transcript")
 
             latency = event.get("latency_ms", 0)
@@ -851,7 +1012,13 @@ async def receive_stt_events(
                 final_transcript_parts.append(transcript)
                 last_final_at = time.perf_counter()
 
-            if transcript and ai_speaking.is_set():
+            if (
+                ai_speaking.is_set()
+                and should_interrupt_from_transcript(
+                    transcript,
+                    interruption_sensitivity,
+                )
+            ):
                 request_barge_in("final transcript")
 
             latency = event.get("latency_ms", 0)
@@ -884,6 +1051,8 @@ async def receive_stt_events(
                 await dispatch_utterance("speech_final")
 
         elif event_type == "speech_started":
+            if last_activity is not None:
+                last_activity[0] = time.monotonic()
             turn_dispatched = False
             stt_backend = event.get("stt_backend", "")
 
@@ -894,8 +1063,12 @@ async def receive_stt_events(
                 "user_speech_started",
             )
 
-            if ai_speaking.is_set() and stt_backend == "flux":
-                request_barge_in("Flux StartOfTurn")
+            if (
+                ai_speaking.is_set()
+                and stt_backend == "flux"
+                and interruption_sensitivity <= 0.05
+            ):
+                request_barge_in("immediate Flux StartOfTurn")
 
         elif event_type == "utterance_end":
             print("[VAD] Utterance ended")
@@ -992,6 +1165,48 @@ def signal_session_ready() -> None:
     ready_path.touch(exist_ok=True)
 
 
+async def run_reminder_scheduler(
+    tts_provider: ElevenLabsTTSProvider,
+    audio_output: LiveKitAudioOutput,
+    ai_speaking: asyncio.Event,
+    interrupt_event: asyncio.Event,
+    last_activity: list[float],
+) -> None:
+    """Speak configured reminder text after each configured idle interval."""
+    if not SESSION_REMINDER_ENABLED or not SESSION_REMINDER_MESSAGE or SESSION_REMINDER_MAX <= 0:
+        return
+    sent = 0
+    while sent < SESSION_REMINDER_MAX:
+        await asyncio.sleep(0.25)
+        if time.monotonic() - last_activity[0] < SESSION_REMINDER_INTERVAL:
+            continue
+        if ai_speaking.is_set():
+            continue
+        # Re-check after acquiring the speech slot to avoid overlapping an answer.
+        if time.monotonic() - last_activity[0] < SESSION_REMINDER_INTERVAL:
+            continue
+        ai_speaking.set()
+        interrupt_event.clear()
+        audio_output.begin_response()
+        try:
+            async for chunk in tts_provider.synthesize(SESSION_REMINDER_MESSAGE):
+                if interrupt_event.is_set():
+                    break
+                await audio_output.send_chunk(chunk)
+            if not interrupt_event.is_set():
+                await audio_output.wait_for_playout()
+                sent += 1
+                last_activity[0] = time.monotonic()
+                print(f"[REMINDER] Played {sent}/{SESSION_REMINDER_MAX}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[REMINDER] Playback failed: {exc}")
+            break
+        finally:
+            ai_speaking.clear()
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1055,6 +1270,13 @@ async def main() -> None:
     audio_output = LiveKitAudioOutput(
         sample_rate=TTS_SAMPLE_RATE,
         channels=TTS_CHANNELS,
+        speech_speed=SESSION_SPEECH_SPEED,
+    )
+
+    print(f"Speech speed: {SESSION_SPEECH_SPEED:.1f}x")
+    print(
+        "Interruption sensitivity: "
+        f"{SESSION_INTERRUPTION_SENSITIVITY:.2f}"
     )
 
     response_queue: asyncio.Queue[
@@ -1063,6 +1285,7 @@ async def main() -> None:
 
     ai_speaking = asyncio.Event()
     interrupt_event = asyncio.Event()
+    last_user_activity = [time.monotonic()]
 
     loop = asyncio.get_running_loop()
 
@@ -1073,6 +1296,8 @@ async def main() -> None:
     stt_adapter: STTStreamAdapter | None = None
     audio_task: asyncio.Task | None = None
     stt_event_task: asyncio.Task | None = None
+    reminder_task: asyncio.Task | None = None
+    ambience: LiveKitAmbience | None = None
     response_task: asyncio.Task | None = None
 
     # Capture the first remote microphone track.
@@ -1111,6 +1336,16 @@ async def main() -> None:
         )
 
         print("Connected to LiveKit.")
+
+        if SESSION_BACKGROUND_SOUND != "none":
+            ambience = LiveKitAmbience(SESSION_BACKGROUND_SOUND)
+            ambience_sid = await ambience.start(room.local_participant)
+            print(
+                f"Background sound '{SESSION_BACKGROUND_SOUND}' published "
+                f"(track: {ambience_sid})."
+            )
+        else:
+            print("Background sound disabled.")
         print(f"Room: {room.name}")
         print(
             "Participant: "
@@ -1152,6 +1387,8 @@ async def main() -> None:
                 audio_output,
                 runtime_state,
                 room,
+                SESSION_INTERRUPTION_SENSITIVITY,
+                last_user_activity,
             )
         )
 
@@ -1304,6 +1541,16 @@ async def main() -> None:
             )
         )
 
+        reminder_task = asyncio.create_task(
+            run_reminder_scheduler(
+                tts_provider,
+                audio_output,
+                ai_speaking,
+                interrupt_event,
+                last_user_activity,
+            )
+        )
+
         signal_session_ready()
 
         await runtime_state.set_realtime(
@@ -1369,6 +1616,13 @@ async def main() -> None:
         # Close external connections.
         if stt_adapter is not None:
             await stt_adapter.close()
+
+        if reminder_task is not None:
+            reminder_task.cancel()
+            await asyncio.gather(reminder_task, return_exceptions=True)
+
+        if ambience is not None:
+            await ambience.close()
 
         await audio_output.close()
         await room.disconnect()

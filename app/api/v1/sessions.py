@@ -16,6 +16,7 @@ from app.api.dependencies import get_current_user
 from app.db.session import SessionLocal, get_db
 from app.models.agent import Agent
 from app.models.call import Call
+from app.models.function import AgentFunction
 from app.models.roles import UserRole
 from app.models.user import User
 from app.services.agent_session_manager import (
@@ -312,6 +313,105 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
         db.commit()
         db.refresh(call)
 
+        speech_settings = agent.speech_settings or {}
+        if not isinstance(speech_settings, dict):
+            speech_settings = {}
+
+        raw_speech_speed = speech_settings.get("speed")
+        if raw_speech_speed is None:
+            raw_speech_speed = speech_settings.get("speech_speed", 1.0)
+        try:
+            speech_speed = float(raw_speech_speed)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Invalid speech speed for agent %s; using 1.0",
+                agent.id,
+            )
+            speech_speed = 1.0
+
+        if not 0.5 <= speech_speed <= 2.0:
+            logger.warning(
+                "Speech speed %.3f for agent %s is outside 0.5-2.0; using 1.0",
+                speech_speed,
+                agent.id,
+            )
+            speech_speed = 1.0
+
+        raw_interruption_sensitivity = speech_settings.get(
+            "interruption_sensitivity",
+            0.5,
+        )
+        try:
+            interruption_sensitivity = float(
+                raw_interruption_sensitivity
+            )
+        except (TypeError, ValueError):
+            logger.warning(
+                "Invalid interruption sensitivity for agent %s; using 0.5",
+                agent.id,
+            )
+            interruption_sensitivity = 0.5
+
+        if not 0.0 <= interruption_sensitivity <= 1.0:
+            logger.warning(
+                "Interruption sensitivity %.3f for agent %s is outside 0.0-1.0; using 0.5",
+                interruption_sensitivity,
+                agent.id,
+            )
+            interruption_sensitivity = 0.5
+
+        background_sound = str(speech_settings.get("background_sound") or "none").strip().lower()
+        if background_sound not in {"none", "office", "restaurant", "cafe", "street"}:
+            logger.warning("Unsupported background sound %r for agent %s; disabling", background_sound, agent.id)
+            background_sound = "none"
+
+        reminder_settings = speech_settings.get("reminder_message") or {}
+        if not isinstance(reminder_settings, dict):
+            reminder_settings = {}
+        reminder_enabled = bool(reminder_settings.get("enabled", False))
+        reminder_text = str(reminder_settings.get("message") or "").strip()
+        if reminder_enabled and not reminder_text:
+            reminder_text = "Are you still there? I'm here if you need any help."
+        try:
+            reminder_max = max(0, min(20, int(reminder_settings.get("max_reminders", 0))))
+            reminder_interval = max(1, min(3600, int(reminder_settings.get("interval_seconds", 30))))
+        except (TypeError, ValueError):
+            reminder_max, reminder_interval = 0, 30
+
+        # Agent.functions stores references only; resolve the tenant-owned
+        # function records here and pass immutable configs to the worker.
+        function_refs = agent.functions or []
+        function_ids: list[uuid.UUID] = []
+        for ref in function_refs:
+            if not isinstance(ref, dict) or not ref.get("id") or ref.get("enabled", True) is False:
+                continue
+            try:
+                function_ids.append(uuid.UUID(str(ref["id"])))
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid function reference on agent %s", agent.id)
+
+        function_rows = (
+            db.query(AgentFunction)
+            .filter(
+                AgentFunction.id.in_(function_ids),
+                AgentFunction.client_id == agent.client_id,
+                AgentFunction.enabled.is_(True),
+            )
+            .all()
+            if function_ids else []
+        )
+        runtime_functions = [
+            {
+                "id": str(row.id),
+                "name": row.name,
+                "description": row.description,
+                "type": row.type,
+                "config": row.config or {},
+                "enabled": row.enabled,
+            }
+            for row in function_rows
+        ]
+
         try:
             session, frontend_token = await session_manager.create_session(
                 language=request.language or _agent_language(agent),
@@ -319,6 +419,14 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
                 welcome_message=agent.welcome_message,
                 voice_id=agent.voice,
                 call_id=str(call.id),
+                speech_speed=speech_speed,
+                interruption_sensitivity=interruption_sensitivity,
+                background_sound=background_sound,
+                reminder_enabled=reminder_enabled,
+                reminder_message=reminder_text,
+                reminder_max_reminders=reminder_max,
+                reminder_interval_seconds=reminder_interval,
+                functions=runtime_functions,
             )
 
         except (ValueError, RuntimeError) as exc:

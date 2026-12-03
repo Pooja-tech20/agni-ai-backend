@@ -1,4 +1,4 @@
-﻿"""Authentication API tests using an isolated in-memory SQLite database."""
+"""Authentication API tests using an isolated in-memory SQLite database."""
 
 import os
 
@@ -13,10 +13,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
-from app.core.security import (
-    create_access_token,
-    create_refresh_token,
-    hash_password,
+from app.core.security import hash_password
+from tests.helpers.auth import (
+    access_token_for_user,
+    attach_login_session,
+    refresh_token_for_user,
 )
 from app.db.session import Base, get_db
 from app.main import app
@@ -85,6 +86,9 @@ def env():
     db.commit()
     db.refresh(user)
     db.refresh(inactive_user)
+    attach_login_session(db, user)
+    attach_login_session(db, inactive_user)
+    db.commit()
 
     def override_db():
         session = Session()
@@ -169,10 +173,7 @@ def test_me_requires_authentication(env):
 
 
 def test_me_returns_authenticated_user(env):
-    token = create_access_token(
-        str(env["user"].id),
-        env["user"].role,
-    )
+    token = access_token_for_user(env["user"])
 
     response = env["client"].get(
         "/api/v1/auth/me",
@@ -184,10 +185,7 @@ def test_me_returns_authenticated_user(env):
 
 
 def test_me_rejects_refresh_token(env):
-    token = create_refresh_token(
-        str(env["user"].id),
-        env["user"].role,
-    )
+    token = refresh_token_for_user(env["user"])
 
     response = env["client"].get(
         "/api/v1/auth/me",
@@ -198,10 +196,7 @@ def test_me_rejects_refresh_token(env):
 
 
 def test_me_rejects_inactive_user(env):
-    token = create_access_token(
-        str(env["inactive_user"].id),
-        env["inactive_user"].role,
-    )
+    token = access_token_for_user(env["inactive_user"])
 
     response = env["client"].get(
         "/api/v1/auth/me",
@@ -212,10 +207,7 @@ def test_me_rejects_inactive_user(env):
 
 
 def test_refresh_success(env):
-    token = create_refresh_token(
-        str(env["user"].id),
-        env["user"].role,
-    )
+    token = refresh_token_for_user(env["user"])
 
     response = env["client"].post(
         "/api/v1/auth/refresh",
@@ -230,10 +222,7 @@ def test_refresh_success(env):
 
 
 def test_refresh_rejects_access_token(env):
-    token = create_access_token(
-        str(env["user"].id),
-        env["user"].role,
-    )
+    token = access_token_for_user(env["user"])
 
     response = env["client"].post(
         "/api/v1/auth/refresh",
@@ -253,10 +242,7 @@ def test_refresh_rejects_invalid_token(env):
 
 
 def test_refresh_rejects_inactive_user(env):
-    token = create_refresh_token(
-        str(env["inactive_user"].id),
-        env["inactive_user"].role,
-    )
+    token = refresh_token_for_user(env["inactive_user"])
 
     response = env["client"].post(
         "/api/v1/auth/refresh",
@@ -319,10 +305,7 @@ def test_register_rejects_duplicate_email(env):
 
 
 def test_admin_dashboard_allows_admin(env):
-    token = create_access_token(
-        str(env["user"].id),
-        "admin",
-    )
+    token = access_token_for_user(env["user"])
 
     response = env["client"].get(
         "/api/v1/admin/dashboard",
@@ -350,8 +333,10 @@ def test_admin_dashboard_allows_superadmin(env):
     db.add(superadmin)
     db.commit()
     db.refresh(superadmin)
+    attach_login_session(db, superadmin)
+    db.commit()
 
-    token = create_access_token(str(superadmin.id), superadmin.role)
+    token = access_token_for_user(superadmin)
 
     response = env["client"].get(
         "/api/v1/admin/dashboard",
@@ -363,11 +348,6 @@ def test_admin_dashboard_allows_superadmin(env):
 
 
 def test_admin_dashboard_rejects_regular_user(env):
-    token = create_access_token(
-        str(env["inactive_user"].id),
-        "user",
-    )
-
     # Use an active regular user to test role authorization.
     db = env["db"]
     regular_user = User(
@@ -385,8 +365,10 @@ def test_admin_dashboard_rejects_regular_user(env):
     db.add(regular_user)
     db.commit()
     db.refresh(regular_user)
+    attach_login_session(db, regular_user)
+    db.commit()
 
-    token = create_access_token(str(regular_user.id), regular_user.role)
+    token = access_token_for_user(regular_user)
 
     response = env["client"].get(
         "/api/v1/admin/dashboard",

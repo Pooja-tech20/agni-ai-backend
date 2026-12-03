@@ -23,7 +23,8 @@ from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
 from app.core.config import settings
-from app.core.security import create_access_token, hash_password
+from app.core.security import hash_password
+from tests.helpers.auth import access_token_for_user, attach_login_session
 from app.db.session import Base, get_db
 from app.main import app
 from app.models import (
@@ -71,7 +72,7 @@ def _user(db, org, email, role="admin"):
 
 
 def _hdr(user):
-    return {"Authorization": f"Bearer {create_access_token(str(user.id), user.role)}"}
+    return {"Authorization": f"Bearer {access_token_for_user(user)}"}
 
 
 @pytest.fixture()
@@ -101,6 +102,9 @@ def env(monkeypatch):
     db.commit()
     for o in (org_a, org_b, admin_a, member_a, admin_b, root, agent, pn):
         db.refresh(o)
+    for user in (admin_a, member_a, admin_b, root):
+        attach_login_session(db, user)
+    db.commit()
 
     def override_db():
         s = Session()

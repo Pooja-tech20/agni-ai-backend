@@ -12,7 +12,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
-from app.core.security import create_access_token, hash_password
+from app.core.security import hash_password
+from tests.helpers.auth import access_token_for_user, attach_login_session
 from app.db.session import Base, get_db
 from app.main import app
 from app.models import Client, User
@@ -64,6 +65,9 @@ def env():
     kb_a = KnowledgeBase(client_id=org_a.id, name="Org A KB", status="active")
     db.add(kb_a)
     db.commit()
+    for user in (user_a, user_b, superadmin):
+        attach_login_session(db, user)
+    db.commit()
 
     def override_db():
         session = Session()
@@ -74,7 +78,7 @@ def env():
 
     app.dependency_overrides[get_db] = override_db
     def auth(user):
-        return {"Authorization": f"Bearer {create_access_token(str(user.id), user.role)}"}
+        return {"Authorization": f"Bearer {access_token_for_user(user)}"}
     yield {
         "client": TestClient(app), "a": auth(user_a), "b": auth(user_b),
         "super": auth(superadmin), "org_a": org_a, "org_b": org_b, "kb_a": kb_a,
