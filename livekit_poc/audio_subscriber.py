@@ -58,6 +58,7 @@ from app.voice.livekit_ambience import LiveKitAmbience
 from app.voice.openai_llm_provider import OpenAILLMProvider
 from app.voice.function_runtime import close_livekit_room, execute_agent_function
 from app.voice.session_runtime_state import SessionRuntimeState
+from app.services.call_heartbeat import run_worker_heartbeat
 from app.voice.stt_stream_adapter import STTStreamAdapter
 
 
@@ -80,6 +81,8 @@ PARTICIPANT_IDENTITY = (
     os.getenv("AGNI_SESSION_PARTICIPANT_IDENTITY")
     or os.getenv("LIVEKIT_SUBSCRIBER_IDENTITY", "agni-audio-subscriber")
 )
+
+SESSION_CALL_ID = os.getenv("AGNI_SESSION_CALL_ID", "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -1228,6 +1231,13 @@ async def main() -> None:
     runtime_state = SessionRuntimeState(SESSION_RUNTIME_FILE)
     await runtime_state.initialize()
 
+    heartbeat_task: asyncio.Task | None = None
+    if SESSION_CALL_ID:
+        heartbeat_task = asyncio.create_task(
+            run_worker_heartbeat(SESSION_CALL_ID, os.getpid()),
+            name=f"agni-call-heartbeat-{SESSION_CALL_ID}",
+        )
+
     print()
     print("=" * 72)
     print("AGNI AI - INTEGRATED VOICE PIPELINE")
@@ -1631,6 +1641,10 @@ async def main() -> None:
             "ended",
             "session_ended",
         )
+
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
 
         print("Disconnected from LiveKit.")
 

@@ -107,6 +107,11 @@ class Call(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Web-worker liveness metadata. Phone calls are reconciled through provider callbacks.
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    worker_pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     client: Mapped["Client"] = relationship(back_populates="calls")

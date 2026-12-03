@@ -45,15 +45,25 @@ async def lifespan(app: FastAPI):
             recovered,
         )
 
+    from app.services.call_heartbeat import run_call_recovery_loop
+
+    call_recovery_task = None
     workers = []
-    if settings.RUN_BACKGROUND_WORKERS:
-        from app.workers.runner import start_workers
-
-        workers = start_workers()
-
     try:
+        call_recovery_task = asyncio.create_task(
+            run_call_recovery_loop(),
+            name="agni-call-recovery",
+        )
+        if settings.RUN_BACKGROUND_WORKERS:
+            from app.workers.runner import start_workers
+
+            workers = start_workers()
+
         yield
     finally:
+        if call_recovery_task is not None:
+            call_recovery_task.cancel()
+            await asyncio.gather(call_recovery_task, return_exceptions=True)
         if workers:
             from app.workers.runner import stop_workers
 

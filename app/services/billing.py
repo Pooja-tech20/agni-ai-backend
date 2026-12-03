@@ -113,8 +113,14 @@ def apply_transaction(
 
 
 def ensure_can_call(db: Session, client_id: uuid.UUID) -> Client:
-    """Raise BillingError unless this org may start another call right now."""
-    client = db.get(Client, client_id)
+    """Lock the organization and validate that it may start another call.
+
+    The row lock is deliberately held until the caller commits the new Call
+    row. All call-creation paths use this function before counting active
+    calls, so concurrent requests for the same organization serialize and
+    cannot both consume the same final concurrency slot.
+    """
+    client = get_client_locked(db, client_id)
     if client is None:
         raise BillingError("Organization not found", 404, "ORG_NOT_FOUND")
     if not client.is_active:
@@ -137,6 +143,11 @@ def count_active_calls(db: Session, client_id: uuid.UUID) -> int:
 
 
 def ensure_concurrency_room(db: Session, client: Client) -> None:
+    """Check capacity while the caller holds the client row FOR UPDATE.
+
+    Callers must invoke ensure_can_call() first and must keep the same
+    transaction open until the new Call row is inserted and committed.
+    """
     if count_active_calls(db, client.id) >= client.max_concurrent_calls:
         raise BillingError(
             "Concurrent call limit reached for this organization", 429, "CONCURRENCY_LIMIT"

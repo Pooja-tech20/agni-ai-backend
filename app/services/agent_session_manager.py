@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 from livekit import api
 
 from app.voice.voice_registry import get_voice_profile
+from app.services.call_heartbeat import record_worker_heartbeat
 
 
 load_dotenv(".env.local", override=True)
@@ -419,6 +420,22 @@ class AgentSessionManager:
             raise RuntimeError(
                 f"Could not start the voice worker: {exc}"
             ) from exc
+
+        # Persist the child PID immediately. If the API restarts, the recovery
+        # loop can distinguish a live worker from an abandoned call.
+        if call_id:
+            try:
+                recorded = record_worker_heartbeat(call_id, popen.pid)
+                if not recorded:
+                    raise RuntimeError(
+                        "Call was finalized before its voice worker could register"
+                    )
+            except Exception:
+                try:
+                    popen.terminate()
+                except OSError:
+                    pass
+                raise
 
         process = _AgentProcess(popen)
 
