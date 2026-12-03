@@ -334,6 +334,29 @@ class AgentSessionManager:
             selected_voice_id = voice.id
             selected_voice_gender = voice.gender
 
+            # Resolve agent identity using the selected voice display name.
+            if system_prompt:
+                system_prompt = system_prompt.replace(
+                    "{{agent_name}}", voice.name
+                )
+
+            if welcome_message:
+                default_welcome = (
+                    "Hello! Welcome to our customer support. "
+                    "How can I help you today?"
+                )
+
+                if welcome_message.strip() == default_welcome:
+                    welcome_message = (
+                        f"Hello! I am {voice.name}. "
+                        "Welcome to our customer support. "
+                        "How can I help you today?"
+                    )
+                else:
+                    welcome_message = welcome_message.replace(
+                        "{{agent_name}}", voice.name
+                    )
+
         # Validate LiveKit settings before starting the worker.
         _ = self.livekit_url
 

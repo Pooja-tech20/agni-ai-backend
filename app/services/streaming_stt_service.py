@@ -1305,8 +1305,8 @@ class DeepgramSTTService:
             "tuple",
         ]
 
-        # Build the connect kwargs conditionally so language_hint
-        # is only present when language is "multi".
+        # Nova-3 V1 does not support language_hint in our SDK.
+        # Preserve multilingual recognition using language="multi".
         nova_connect_kwargs = {
             "model": "nova-3",
             "language": self.language,
@@ -1320,14 +1320,6 @@ class DeepgramSTTService:
             "smart_format": True,
             "keyterm": keyterms,
         }
-        
-        if (
-            self.language == "multi"
-            and self.language_hints
-        ):
-            nova_connect_kwargs["language_hint"] = (
-                self.language_hints
-            )
 
         logger.info(
             "Opening Nova-3 connection (language=%s).",
