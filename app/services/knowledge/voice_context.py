@@ -1,4 +1,3 @@
-
 """Resolve and retrieve Knowledge Base context for voice calls."""
 
 import logging
@@ -6,6 +5,8 @@ import uuid
 from dataclasses import dataclass
 import re
 import unicodedata
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -30,9 +31,14 @@ from app.services.knowledge.query_router import (
 )
 from app.services.knowledge.query_rewriter import (
     needs_context_rewrite,
+    resolve_simple_followup,
 )
 
 logger = logging.getLogger(__name__)
+_TRANSLATION_EXECUTOR = ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="voice-rag-translation",
+)
 
 
 GENERAL_CONVERSATION_QUERIES = frozenset({
@@ -96,6 +102,37 @@ def is_general_conversation(query: str) -> bool:
 
     return normalized in GENERAL_CONVERSATION_QUERIES
 
+
+
+
+# Conservative standalone topic requests; preserve all entity tokens and digits.
+_LOCAL_TOPIC = r"(?P<topic>[a-z0-9][a-z0-9 -]{1,79})"
+_LOCAL_TOPIC_PATTERNS = (
+    re.compile(r"(?:tell me about|give me details about|give me information about) " + _LOCAL_TOPIC),
+    re.compile(r"(?:मला )?" + _LOCAL_TOPIC + r" बद्दल (?:माहिती दे|माहिती सांगा|माहिती हवी आहे|माहिती हवी होती)"),
+    re.compile(r"(?:मुझे )?" + _LOCAL_TOPIC + r" के बारे में (?:बताओ|बताइए|जानकारी दो|जानकारी चाहिए)"),
+    re.compile(_LOCAL_TOPIC + r" ke baare mein (?:batao|bataye|jankari chahiye)"),
+)
+_LOCAL_TOPIC_BLOCKERS = frozenset({
+    "it", "its", "this", "that", "these", "those", "them", "they",
+    "and", "or", "but", "versus", "vs", "all", "other", "your", "my",
+    "our", "their", "he", "she", "his", "her", "same", "there",
+    "price", "cost", "warranty", "refund", "fee", "not", "without",
+    "under", "over", "between", "with", "compare", "except",
+})
+
+
+def local_topic_search_query(query: str) -> str | None:
+    normalized = unicodedata.normalize("NFC", query).casefold().strip()
+    normalized = re.sub(r"[?!.,।]+$", "", normalized).strip()
+    normalized = re.sub(r"\s+", " ", normalized)
+    for pattern in _LOCAL_TOPIC_PATTERNS:
+        match = pattern.fullmatch(normalized)
+        if match:
+            topic = match.group("topic").strip()
+            if not set(topic.split()) & _LOCAL_TOPIC_BLOCKERS:
+                return topic
+    return None
 
 
 @dataclass(frozen=True)
@@ -192,6 +229,24 @@ def resolve_voice_context(
     rewrite_attempted = False
     keyword_attempted = False
 
+    # Explicit standalone topics can use a local, authorized keyword lookup.
+    # On a miss preserve the existing multilingual and semantic fallback.
+    local_query = local_topic_search_query(query)
+    if local_query:
+        local_chunks = retrieve_by_keywords(
+            db=db,
+            query=local_query,
+            client_id=client_id,
+            knowledge_base_ids=knowledge_base_ids,
+        )
+        if local_chunks:
+            logger.info("[RAG CONTEXT] standalone local keyword hit")
+            return VoiceKnowledgeContext(
+                enabled=True,
+                context=build_knowledge_context(local_chunks),
+                chunk_count=len(local_chunks),
+            )
+
     # Stage 0: Context-aware query rewriting.
     if needs_context_rewrite(query, conversation_history):
 
@@ -201,6 +256,33 @@ def resolve_voice_context(
             "[RAG CONTEXT] contextual rewrite requested"
         )
 
+        rewritten_query = resolve_simple_followup(
+            query,
+            conversation_history,
+        )
+
+        if rewritten_query:
+            logger.info(
+                "[RAG CONTEXT] local rewrite successful"
+            )
+
+            local_chunks = retrieve_by_keywords(
+                db=db,
+                query=rewritten_query,
+                client_id=client_id,
+                knowledge_base_ids=knowledge_base_ids,
+            )
+
+            if local_chunks:
+                context = build_knowledge_context(local_chunks)
+
+                return VoiceKnowledgeContext(
+                    enabled=True,
+                    context=context,
+                    chunk_count=len(local_chunks),
+                )
+
+        # Preserve the existing rewriting fallback.
         rewritten_query = translate_query_to_english(
             query,
             conversation_history=conversation_history,
@@ -233,35 +315,79 @@ def resolve_voice_context(
                 "using original query"
             )
 
-    # Stage 1: Semantic retrieval.
+    # Stage 1: Semantic retrieval with optional parallel translation.
+    translation_future = None
+
+    parallel_translation_enabled = (
+        os.getenv(
+            "VOICE_RAG_PARALLEL_TRANSLATION",
+            "false",
+        ).strip().lower() == "true"
+    )
+
     if not chunks:
 
-        chunks = retrieve_knowledge(
-            db=db,
-            query=search_query,
-            client_id=client_id,
-            knowledge_base_ids=knowledge_base_ids,
-        )
+        if (
+            parallel_translation_enabled
+            and not rewrite_attempted
+            and needs_translation(query)
+        ):
+            logger.info(
+                "[RAG PARALLEL] Starting translation alongside "
+                "semantic retrieval"
+            )
+
+            translation_future = _TRANSLATION_EXECUTOR.submit(
+                translate_query_to_english,
+                query,
+            )
+
+        try:
+            chunks = retrieve_knowledge(
+                db=db,
+                query=search_query,
+                client_id=client_id,
+                knowledge_base_ids=knowledge_base_ids,
+            )
+
+        except Exception:
+            if translation_future is not None:
+                translation_future.cancel()
+            raise
 
         if chunks:
-
             retrieval_method = (
                 "contextual_semantic"
                 if search_query != query
                 else "semantic"
             )
 
+            if translation_future is not None:
+                translation_future.cancel()
+
+            logger.info(
+                "[RAG PARALLEL] Semantic retrieval succeeded; "
+                "translation result not required"
+            )
+
     # Stage 2: Multilingual translation fallback.
-    # Avoid a second rewriting API request in the same turn.
     if (
         not chunks
         and not rewrite_attempted
         and needs_translation(query)
     ):
 
-        translated_query = translate_query_to_english(
-            query
-        )
+        if translation_future is not None:
+            translated_query = translation_future.result()
+
+            logger.info(
+                "[RAG PARALLEL] Using parallel translation result"
+            )
+
+        else:
+            translated_query = translate_query_to_english(
+                query
+            )
 
         if translated_query:
 
@@ -297,7 +423,7 @@ def resolve_voice_context(
 
     # Stage 3: Local keyword fallback.
     # Avoid repeating an identical keyword search.
-    if not chunks and not keyword_attempted:
+    if not chunks and not keyword_attempted and search_query.strip().casefold() != local_query:
 
         chunks = retrieve_by_keywords(
             db=db,

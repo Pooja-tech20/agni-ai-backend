@@ -76,6 +76,7 @@ The endpoint sends JSON events back to the client:
 
 from __future__ import annotations
 
+import time
 import hmac
 import inspect
 
@@ -553,6 +554,11 @@ async def stt_stream(
         # Receive continuous audio from WebSocket client
         # ---------------------------------------------------------------
 
+        audio_chunks_received = 0
+        audio_bytes_received = 0
+        last_audio_log_at = time.monotonic()
+        audio_log_interval = 5.0
+
         while True:
 
             try:
@@ -573,15 +579,26 @@ async def stt_stream(
                 break
 
             if audio_chunk:
+                await audio_queue.put(audio_chunk)
 
-                logger.info(
-                    "STT API received audio chunk: %d bytes",
-                    len(audio_chunk),
-                )
+                audio_chunks_received += 1
+                audio_bytes_received += len(audio_chunk)
 
-                await audio_queue.put(
-                    audio_chunk
-                )
+                now = time.monotonic()
+
+                if now - last_audio_log_at >= audio_log_interval:
+                    logger.info(
+                        "STT audio stream: chunks=%d | bytes=%d | "
+                        "interval=%.2fs | queue_depth=%d",
+                        audio_chunks_received,
+                        audio_bytes_received,
+                        now - last_audio_log_at,
+                        audio_queue.qsize(),
+                    )
+
+                    audio_chunks_received = 0
+                    audio_bytes_received = 0
+                    last_audio_log_at = now
 
     # -----------------------------------------------------------------------
     # Configuration errors
