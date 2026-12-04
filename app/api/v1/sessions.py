@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -26,6 +28,7 @@ from app.services.agent_session_manager import (
 )
 from app.services.call_analysis import analyze_call  # noqa: F401  (kept for /calls/{id}/analyze users)
 from app.services.call_lifecycle import finalize_call
+from app.services.call_heartbeat import record_worker_heartbeat
 from app.services.post_call import run_post_call_pipeline
 from app.services.billing import ensure_can_call, ensure_concurrency_room
 
@@ -34,11 +37,112 @@ logger = logging.getLogger(__name__)
 NOT_FOUND = "Agent session not found"
 
 
+def _safe_call_setting_int(
+    value: object,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+    setting_name: str,
+) -> int:
+    """Normalize persisted UI values without blocking an otherwise valid web call.
+
+    Older frontend builds may persist an empty string or null for an untouched
+    slider. In that case use the documented default. Invalid/out-of-range
+    values are logged and also fall back to the safe default.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+
+    # bool is an int subclass; do not accept True/False as numeric settings.
+    if isinstance(value, bool):
+        logger.warning("Invalid %s value in saved call settings; using default", setting_name)
+        return default
+
+    try:
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ValueError("non-integral value")
+            parsed = int(value)
+        else:
+            parsed = int(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Invalid %s value in saved call settings; using default", setting_name)
+        return default
+
+    if not minimum <= parsed <= maximum:
+        logger.warning("Out-of-range %s value in saved call settings; using default", setting_name)
+        return default
+    return parsed
+
+
+# Supports both the documented {{variable_name}} syntax and the Agent
+# Builder's {variable_name} syntax. The single-brace alternative deliberately
+# excludes adjacent braces so a double-brace placeholder is matched once.
+_PLACEHOLDER = re.compile(
+    r"(?<!\{)\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}(?!\})"
+    r"|\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}"
+)
+
+
+def render_template(
+    text: str | None,
+    variables: dict[str, str],
+) -> str | None:
+    """Render {name} and {{name}} placeholders before LLM/TTS.
+
+    Unknown placeholders are removed and logged rather than spoken aloud.
+    Non-placeholder braces (for example JSON objects) remain unchanged.
+    """
+    if not text:
+        return text
+
+    unresolved: list[str] = []
+
+    def replace(match: re.Match) -> str:
+        key = match.group(1) or match.group(2)
+        value = variables.get(key.lower())
+
+        if value is None:
+            unresolved.append(key)
+            return ""
+
+        return value
+
+    rendered = _PLACEHOLDER.sub(replace, text)
+
+    if unresolved:
+        logger.warning(
+            "Unresolved template placeholders removed: %s",
+            ", ".join(sorted(set(unresolved))),
+        )
+
+    return rendered
+
+
 class CreateSessionRequest(BaseModel):
     agent_id: uuid.UUID
     caller_name: str | None = Field(default=None, max_length=255)
     caller_number: str | None = Field(default=None, max_length=50)
     language: str | None = None
+    # Per-call values override Agent Builder custom values, but never built-ins.
+    variables: dict[str, str] = Field(default_factory=dict, max_length=100)
+
+    @field_validator("variables")
+    @classmethod
+    def validate_variables(cls, values: dict[str, str]) -> dict[str, str]:
+        normalized: dict[str, str] = {}
+        for raw_key, value in values.items():
+            key = raw_key.strip().lower() if isinstance(raw_key, str) else ""
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", key):
+                raise ValueError(
+                    "variable names must start with a letter or underscore "
+                    "and contain only letters, numbers, and underscores"
+                )
+            if len(value) > 4000:
+                raise ValueError(f"variable '{key}' exceeds 4000 characters")
+            normalized[key] = value
+        return normalized
 
     @field_validator("language")
     @classmethod
@@ -128,6 +232,50 @@ def _user_display_name(user: User) -> str | None:
     return name or None
 
 
+
+def _agent_display_name(agent: Agent) -> str:
+    """Name spoken for {{agent_name}}.  Change `name` if your column differs."""
+    name = str(getattr(agent, "name", "") or "").strip()
+
+    return name or "your AI assistant"
+
+
+def _template_variables(
+    *,
+    agent: Agent,
+    org: object,
+    caller_name: str | None,
+    caller_number: str | None,
+    language: str,
+) -> dict[str, str]:
+    """Values available as {{placeholders}} in the prompt and welcome text."""
+    company = str(getattr(org, "name", "") or "").strip()
+    agent_name = _agent_display_name(agent)
+
+    # Built-ins are authoritative and are merged last so a caller cannot
+    # spoof agent/company/caller metadata through custom variables.
+    custom = getattr(agent, "prompt_variables", None) or {}
+    variables: dict[str, str] = {}
+    if isinstance(custom, dict):
+        for raw_key, raw_value in custom.items():
+            if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+                continue
+            key = raw_key.strip().lower()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", key):
+                variables[key] = raw_value
+
+    return {
+        **variables,
+        "agent_name": agent_name,
+        "agent": agent_name,
+        # "there" keeps greetings natural: "Hi {{caller_name}}" -> "Hi there"
+        "caller_name": (caller_name or "").strip() or "there",
+        "caller_number": (caller_number or "").strip(),
+        "language": language,
+        "company_name": company,
+        "organization_name": company,
+    }
+
 def _agent_language(agent: Agent) -> str:
     """Resolve the primary language selected in Agent Builder."""
     builder = (agent.agent_metadata or {}).get("builder", {})
@@ -210,8 +358,22 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
                 or session_id in ended_by_api
             )
 
+            worker_end_reason = None
+            runtime_file = getattr(session, "runtime_file", None)
+            if runtime_file:
+                try:
+                    with open(runtime_file, "r", encoding="utf-8") as handle:
+                        runtime_data = json.load(handle)
+                    worker_end_reason = (
+                        (runtime_data.get("realtime") or {}).get("last_event")
+                    )
+                except (OSError, ValueError, TypeError):
+                    worker_end_reason = None
+
             if session_id in timed_out:
                 end_reason = "max_duration"
+            elif worker_end_reason == "silence_timeout":
+                end_reason = "silence_timeout"
             elif session_id in ended_by_api:
                 end_reason = "user_hangup"
             else:
@@ -296,15 +458,68 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
         org = ensure_can_call(db, agent.client_id)
         ensure_concurrency_room(db, org)
 
+        caller_name = (
+            (request.caller_name or "").strip()
+            or _user_display_name(current_user)
+        )
+        caller_number = (request.caller_number or "").strip() or None
+        language = request.language or _agent_language(agent)
+
+        # Fill {{agent_name}} etc. BEFORE the worker sees the text, so the
+        # LLM never repeats a raw placeholder and TTS never reads braces.
+        template_variables = _template_variables(
+            agent=agent,
+            org=org,
+            caller_name=caller_name,
+            caller_number=caller_number,
+            language=language,
+        )
+        # Request-supplied dynamic values override saved custom variables.
+        # Built-in values remain protected and cannot be spoofed.
+        request_variables = request.variables or {}
+        for key, value in request_variables.items():
+            if key not in {
+                "agent_name", "agent", "caller_name", "caller_number",
+                "language", "company_name", "organization_name",
+            }:
+                template_variables[key] = value
+
+        system_prompt = render_template(
+            agent.system_prompt,
+            template_variables,
+        )
+        welcome_message = render_template(
+            agent.welcome_message,
+            template_variables,
+        )
+
+        # Cross-call memory is opt-in at the Agent level and keyed by the
+        # caller's normalized number within this tenant + agent only.
+        if agent.memory_enabled and caller_number:
+            from app.services.caller_memory_service import get_caller_memory
+            caller_memory = get_caller_memory(
+                db,
+                client_id=agent.client_id,
+                agent_id=agent.id,
+                caller_number=caller_number,
+            )
+            if caller_memory:
+                system_prompt = (
+                    (system_prompt or "").rstrip()
+                    + "\\n\\n[MEMORY FROM PREVIOUS CALLS — use only when relevant; "
+                    "do not claim the caller said this in the current call]\\n"
+                    + caller_memory
+                )
+
+
         call = Call(
             client_id=agent.client_id,
             agent_id=agent.id,
             status="in_progress",
             direction="inbound",
             channel="web",
-            caller_name=(request.caller_name or "").strip()
-            or _user_display_name(current_user),
-            caller_number=(request.caller_number or "").strip() or None,
+            caller_name=caller_name,
+            caller_number=caller_number,
             model_name=agent.llm_model,
             started_at=datetime.now(timezone.utc),
         )
@@ -424,11 +639,42 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
             for row in function_rows
         ]
 
+        call_settings = agent.call_settings or {}
+        if not isinstance(call_settings, dict):
+            call_settings = {}
+
+        silence_config = call_settings.get("end_call_on_silence") or {}
+        duration_config = call_settings.get("max_duration") or {}
+        if not isinstance(silence_config, dict):
+            silence_config = {}
+        if not isinstance(duration_config, dict):
+            duration_config = {}
+
+        silence_enabled = silence_config.get("enabled") is True
+        # Call Settings are optional UI preferences. An empty slider value from
+        # an older/incomplete frontend save must never prevent a web call from
+        # starting. Use schema defaults for missing, blank, malformed or
+        # out-of-range values while preserving valid configured values.
+        silence_timeout = _safe_call_setting_int(
+            silence_config.get("timeout_seconds"),
+            default=10,
+            minimum=1,
+            maximum=600,
+            setting_name="end_call_on_silence.timeout_seconds",
+        )
+        max_duration_minutes = _safe_call_setting_int(
+            duration_config.get("duration_minutes"),
+            default=30,
+            minimum=1,
+            maximum=240,
+            setting_name="max_duration.duration_minutes",
+        )
+
         try:
             session, frontend_token = await session_manager.create_session(
-                language=request.language or _agent_language(agent),
-                system_prompt=agent.system_prompt,
-                welcome_message=agent.welcome_message,
+                language=language,
+                system_prompt=system_prompt,
+                welcome_message=welcome_message,
                 voice_id=agent.voice,
                 call_id=str(call.id),
                 speech_speed=speech_speed,
@@ -438,6 +684,8 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
                 reminder_message=reminder_text,
                 reminder_max_reminders=reminder_max,
                 reminder_interval_seconds=reminder_interval,
+                end_call_on_silence_enabled=silence_enabled,
+                silence_timeout_seconds=silence_timeout,
                 functions=runtime_functions,
             )
 
@@ -465,15 +713,36 @@ def create_sessions_router(session_manager: AgentSessionManager) -> APIRouter:
                 "Could not start the voice session",
             ) from exc
 
+        # Register the worker PID from the API process immediately after
+        # process creation. This is the authoritative first heartbeat: it
+        # covers cold and warm workers, including cases where the worker
+        # fails before its own asyncio heartbeat task gets scheduled.
+        try:
+            heartbeat_saved = await asyncio.to_thread(
+                record_worker_heartbeat,
+                str(call.id),
+                session.process.pid,
+            )
+            if not heartbeat_saved:
+                logger.warning(
+                    "Initial worker heartbeat was not recorded for call %s "
+                    "(worker PID %s); the call may already have ended",
+                    call.id,
+                    session.process.pid,
+                )
+        except Exception:
+            # Do not fail an otherwise-created voice session because liveness
+            # metadata could not be written. The worker retries its heartbeat.
+            logger.exception(
+                "Could not register worker PID for call %s",
+                call.id,
+            )
+
         calls[session.session_id] = call.id
 
-        duration_config = (
-            agent.call_settings or {}
-        ).get("max_duration") or {}
-
         max_seconds = (
-            int(duration_config.get("duration_minutes", 0)) * 60
-            if duration_config.get("enabled")
+            max_duration_minutes * 60
+            if duration_config.get("enabled") is True
             else None
         )
 

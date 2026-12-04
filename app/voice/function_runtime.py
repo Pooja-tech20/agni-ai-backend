@@ -20,6 +20,19 @@ from app.core.url_safety import check_public_http_url
 
 logger = logging.getLogger(__name__)
 
+def _function_config(fn: dict[str, Any]) -> dict[str, Any]:
+    """Read Agent Builder settings from either persisted UI key.
+
+    Current Agent Builder payloads persist `configuration`; older backend
+    records may use `config`. Prefer the current UI key when both exist.
+    """
+    configuration = fn.get("configuration")
+    if isinstance(configuration, dict):
+        return configuration
+    config = fn.get("config")
+    return config if isinstance(config, dict) else {}
+
+
 
 def build_openai_tools(functions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert enabled Agent Builder functions to Responses API tools."""
@@ -30,7 +43,7 @@ def build_openai_tools(functions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         name = str(fn.get("name") or "").strip()
         if not name:
             continue
-        config = fn.get("config") or {}
+        config = _function_config(fn)
         if fn.get("type") == "webhook":
             schema = config.get("parameters") or {"type": "object", "properties": {}}
         elif fn.get("type") == "transfer_call" and config.get("transfer_to") == "dynamic":
@@ -80,26 +93,49 @@ async def _assert_public_dns(url: str) -> None:
 async def _execute_client_function(
     fn: dict[str, Any], arguments: dict[str, Any], *, room: rtc.Room, timeout_seconds: int = 30
 ) -> dict[str, Any]:
-    """Dispatch a client-side function and await the frontend acknowledgement.
+    """Dispatch a browser function and await its correlated frontend result.
 
-    Frontend contract: listen on topic ``agni/function-call`` and publish a JSON
-    response on ``agni/function-result`` with the same request_id, ``ok`` and
-    optional ``result`` or ``error`` fields.
+    The browser must listen on ``agni/function-call`` and publish a JSON object
+    on ``agni/function-result`` containing the same ``request_id`` and either
+    ``{"ok": true, "result": ...}`` or ``{"ok": false, "error": "..."}``.
     """
     request_id = str(uuid.uuid4())
     loop = asyncio.get_running_loop()
     result_future: asyncio.Future[dict[str, Any]] = loop.create_future()
 
+    def complete(payload: dict[str, Any]) -> None:
+        def _set_result() -> None:
+            if not result_future.done():
+                result_future.set_result(payload)
+        loop.call_soon_threadsafe(_set_result)
+
     def on_data_received(packet: Any) -> None:
+        if getattr(packet, "topic", "") != "agni/function-result":
+            return
         try:
-            if getattr(packet, "topic", "") != "agni/function-result":
+            raw = bytes(packet.data)
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+            # A packet without a parseable request_id cannot safely be
+            # attributed to this invocation; ignore it and let timeout apply.
+            logger.warning("Ignoring malformed client-function result packet")
+            return
+
+        if not isinstance(payload, dict) or payload.get("request_id") != request_id:
+            return
+        if not isinstance(payload.get("ok"), bool):
+            complete({"_protocol_error": "Client function result field 'ok' must be a boolean."})
+            return
+        if payload["ok"] is True:
+            if "result" not in payload:
+                complete({"_protocol_error": "Successful client function result must include 'result'."})
                 return
-            payload = json.loads(bytes(packet.data).decode("utf-8"))
-            if payload.get("request_id") != request_id or result_future.done():
+        else:
+            error = payload.get("error")
+            if not isinstance(error, str) or not error.strip():
+                complete({"_protocol_error": "Failed client function result must include a non-empty string 'error'."})
                 return
-            result_future.set_result(payload)
-        except Exception:
-            logger.debug("Ignoring malformed client-function result packet", exc_info=True)
+        complete(payload)
 
     room.on("data_received", on_data_received)
     event = {
@@ -120,14 +156,24 @@ async def _execute_client_function(
             response = await asyncio.wait_for(result_future, timeout=timeout_seconds)
         except asyncio.TimeoutError:
             return {"ok": False, "error": "Client function timed out waiting for the frontend result."}
+
+        if "_protocol_error" in response:
+            return {"ok": False, "error": response["_protocol_error"], "error_code": "invalid_client_response"}
+        if response["ok"] is False:
+            return {
+                "ok": False,
+                "error": response["error"].strip(),
+                "error_code": "client_function_failed",
+                "execution_message": _function_config(fn).get("execution_message"),
+            }
         return {
-            "ok": bool(response.get("ok")),
-            "data": response.get("result"),
-            "error": response.get("error"),
-            "execution_message": (fn.get("config") or {}).get("execution_message"),
+            "ok": True,
+            "data": response["result"],
+            "execution_message": _function_config(fn).get("execution_message"),
         }
     finally:
-        # LiveKit's EventEmitter supports off() in the pinned RTC SDK.
+        if not result_future.done():
+            result_future.cancel()
         try:
             room.off("data_received", on_data_received)
         except Exception:
@@ -175,9 +221,9 @@ def _parse_clock_time(value: Any) -> int:
 async def _execute_webhook(
     fn: dict[str, Any], arguments: dict[str, Any], *, room: rtc.Room
 ) -> dict[str, Any]:
-    config = fn.get("config") or {}
+    config = _function_config(fn)
     if config.get("function_type", "custom") == "client":
-        timeout = max(1, min(60, int(config.get("timeout_seconds", 30))))
+        timeout = max(1, min(30, int(config.get("timeout_seconds", 10))))
         return await _execute_client_function(fn, arguments, room=room, timeout_seconds=timeout)
 
     url = check_public_http_url(str(config.get("url") or ""))
@@ -188,8 +234,10 @@ async def _execute_webhook(
     # to a private address (SSRF protection).
     retries = max(0, min(5, int(config.get("retries", 0))))
     last_error: Exception | None = None
+    attempts_made = 0
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for attempt in range(retries + 1):
+            attempts_made += 1
             try:
                 # Re-resolve on every attempt so DNS changes cannot bypass the
                 # private-address check between retries.
@@ -226,8 +274,8 @@ async def _execute_webhook(
             if attempt < retries:
                 await asyncio.sleep(min(4.0, 0.25 * (2 ** attempt)))
     if isinstance(last_error, httpx.HTTPStatusError):
-        return {"ok": False, "error": f"Webhook returned HTTP {last_error.response.status_code}.", "attempts": retries + 1}
-    return {"ok": False, "error": f"Webhook request failed after {retries + 1} attempt(s): {type(last_error).__name__ if last_error else 'unknown error'}.", "attempts": retries + 1}
+        return {"ok": False, "error": f"Webhook returned HTTP {last_error.response.status_code}.", "attempts": attempts_made}
+    return {"ok": False, "error": f"Webhook request failed after {attempts_made} attempt(s): {type(last_error).__name__ if last_error else 'unknown error'}.", "attempts": attempts_made}
 
 
 async def close_livekit_room(room_name: str, *, retries: int = 2) -> None:
@@ -274,7 +322,7 @@ async def execute_agent_function(
         return {"ok": False, "error": "Function is not configured or is disabled."}
 
     kind = fn.get("type")
-    config = fn.get("config") or {}
+    config = _function_config(fn)
     try:
         if kind == "webhook":
             return await _execute_webhook(fn, arguments, room=room)

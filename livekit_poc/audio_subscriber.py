@@ -192,6 +192,23 @@ SESSION_REMINDER_INTERVAL = max(1, min(3600, int(os.getenv("AGNI_SESSION_REMINDE
 SESSION_READY_FILE = os.getenv("AGNI_SESSION_READY_FILE")
 SESSION_RUNTIME_FILE = os.getenv("AGNI_SESSION_RUNTIME_FILE")
 
+SESSION_END_CALL_ON_SILENCE = (
+    os.getenv("AGNI_SESSION_END_CALL_ON_SILENCE", "false").strip().lower()
+    == "true"
+)
+try:
+    SESSION_SILENCE_TIMEOUT_SECONDS = int(
+        os.getenv("AGNI_SESSION_SILENCE_TIMEOUT_SECONDS", "10")
+    )
+except ValueError as exc:
+    raise RuntimeError(
+        "Invalid AGNI_SESSION_SILENCE_TIMEOUT_SECONDS"
+    ) from exc
+if not 1 <= SESSION_SILENCE_TIMEOUT_SECONDS <= 600:
+    raise RuntimeError(
+        "AGNI_SESSION_SILENCE_TIMEOUT_SECONDS must be between 1 and 600"
+    )
+
 SESSION_ID = os.getenv("AGNI_SESSION_ID")
 CALL_ID = os.getenv("AGNI_SESSION_CALL_ID")
 try:
@@ -902,6 +919,40 @@ def should_interrupt_from_transcript(
     return len(text) >= minimum_characters
 
 
+async def run_silence_watchdog(
+    last_user_activity: list[float],
+    ai_speaking: asyncio.Event,
+    shutdown_event: asyncio.Event,
+    runtime_state: SessionRuntimeState,
+    timeout_seconds: int,
+    end_reason: list[str],
+) -> None:
+    """Stop this call after sustained user silence, excluding AI playback."""
+    while not shutdown_event.is_set():
+        if ai_speaking.is_set():
+            # AI speech must never consume the caller's silence allowance.
+            last_user_activity[0] = time.monotonic()
+            await asyncio.sleep(0.2)
+            continue
+
+        elapsed = time.monotonic() - last_user_activity[0]
+        remaining = timeout_seconds - elapsed
+        if remaining <= 0:
+            end_reason[0] = "silence_timeout"
+            logger.info(
+                "Ending session for silence timeout (%s seconds)",
+                timeout_seconds,
+            )
+            await runtime_state.set_realtime(
+                "ending",
+                "silence_timeout",
+            )
+            shutdown_event.set()
+            return
+
+        await asyncio.sleep(min(0.2, remaining))
+
+
 async def receive_stt_events(
     stt_adapter: STTStreamAdapter,
     response_queue: asyncio.Queue[
@@ -1308,6 +1359,9 @@ async def main() -> None:
     ai_speaking = asyncio.Event()
     interrupt_event = asyncio.Event()
     last_user_activity = [time.monotonic()]
+    shutdown_event = asyncio.Event()
+    session_end_reason = ["session_ended"]
+    silence_watchdog_task: asyncio.Task | None = None
 
     loop = asyncio.get_running_loop()
 
@@ -1423,6 +1477,25 @@ async def main() -> None:
                 stt_adapter,
             )
         )
+
+        if SESSION_END_CALL_ON_SILENCE:
+            logger.info(
+                "End-call-on-silence enabled: timeout=%s seconds",
+                SESSION_SILENCE_TIMEOUT_SECONDS,
+            )
+            silence_watchdog_task = asyncio.create_task(
+                run_silence_watchdog(
+                    last_user_activity,
+                    ai_speaking,
+                    shutdown_event,
+                    runtime_state,
+                    SESSION_SILENCE_TIMEOUT_SECONDS,
+                    session_end_reason,
+                ),
+                name=f"agni-silence-watchdog-{SESSION_ID or 'session'}",
+            )
+        else:
+            logger.info("End-call-on-silence disabled for this session")
 
         # Speak the optional welcome message.
         if WELCOME_MESSAGE:
@@ -1601,7 +1674,7 @@ async def main() -> None:
         print("Only completed utterances are sent to OpenAI.")
         print("OpenAI text is streamed toward ElevenLabs in real time.")
 
-        await asyncio.Event().wait()
+        await shutdown_event.wait()
 
     finally:
         metrics["ended_at"] = time.time()
@@ -1609,6 +1682,13 @@ async def main() -> None:
 
         print()
         print("Stopping Agni AI voice pipeline...")
+
+        if silence_watchdog_task is not None:
+            silence_watchdog_task.cancel()
+            await asyncio.gather(
+                silence_watchdog_task,
+                return_exceptions=True,
+            )
 
         # Stop active AI generation and playback.
         interrupt_event.set()
@@ -1653,7 +1733,7 @@ async def main() -> None:
 
         await runtime_state.set_realtime(
             "ended",
-            "session_ended",
+            session_end_reason[0],
         )
 
         if heartbeat_task is not None:

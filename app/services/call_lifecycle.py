@@ -13,9 +13,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.call import Call
+from app.models.agent import Agent
 from app.models.call_message import CallMessage
 from app.models.campaign import Campaign
 from app.models.campaign_contact import CampaignContact
+from app.models.contact import Contact
 from app.services.billing import settle_call
 from app.services.webhook_service import enqueue_event
 
@@ -73,6 +75,12 @@ def finalize_call(
     _advance_campaign(db, call)
     if status == "failed":
         enqueue_event(db, call.client_id, "call.failed", _call_summary(call))
+        # Agent Builder webhooks are queued in the same transaction as finalization.
+        try:
+            from app.services.agent_webhook_service import enqueue_agent_webhooks
+            enqueue_agent_webhooks(db, call.id, "call.failed", commit=False)
+        except Exception:
+            logger.exception("Could not queue Agent call.failed webhook for call %s", call.id)
     db.commit()
     return call
 
@@ -146,25 +154,102 @@ def _call_summary(call: Call) -> dict:
 
 
 def build_call_payload(db: Session, call: Call) -> dict:
-    """Full after-call payload (Ravan-style): transcript, recording, analysis."""
+    """Existing organization-webhook payload; retained for compatibility."""
     messages = db.execute(
         select(CallMessage).where(CallMessage.call_id == call.id).order_by(CallMessage.created_at)
     ).scalars().all()
     payload = _call_summary(call)
-    payload.update(
-        {
-            "recording_url": call.recording_url,
-            "summary": call.summary,
-            "sentiment": call.sentiment,
-            "converted": call.converted,
-            "post_call_extraction": call.post_call_extraction_result,
-            "transcript": [
-                {"role": m.role, "content": m.content, "interrupted": m.interrupted}
-                for m in messages
-            ],
-        }
-    )
+    payload.update({
+        "recording_url": call.recording_url,
+        "summary": call.summary,
+        "sentiment": call.sentiment,
+        "converted": call.converted,
+        "post_call_extraction": call.post_call_extraction_result,
+        "transcript": [
+            {"role": message.role, "content": message.content, "interrupted": message.interrupted}
+            for message in messages
+        ],
+    })
     return payload
+
+
+def build_agent_call_payload(db: Session, call: Call) -> dict:
+    """Build the documented Agent after-call webhook payload from persisted data.
+
+    Fields not represented in the current database are emitted as null/omitted;
+    values are never guessed from unrelated fields.
+    """
+    messages = db.execute(
+        select(CallMessage).where(CallMessage.call_id == call.id).order_by(CallMessage.created_at)
+    ).scalars().all()
+    agent = db.get(Agent, call.agent_id)
+    campaign_contact = db.execute(
+        select(CampaignContact, Contact)
+        .join(Contact, Contact.id == CampaignContact.contact_id)
+        .where(CampaignContact.last_call_id == call.id)
+    ).first() if call.campaign_id else None
+    contact_link = campaign_contact[0] if campaign_contact else None
+    contact = campaign_contact[1] if campaign_contact else None
+    extraction = call.post_call_extraction_result or {}
+    if not isinstance(extraction, dict):
+        extraction = {}
+
+    # Keep the documented analysis object stable while deriving only values
+    # that the current post-call pipeline actually stores.
+    analysis = {
+        "sentiment": call.sentiment,
+        "disposition": extraction.get("disposition"),
+        "goals_met": extraction.get("goals_met"),
+        "next_steps": extraction.get("next_steps"),
+    }
+    transcripts = [
+        {
+            "id": str(message.id),
+            "timestamp_ms": max(0, int((_aware(message.created_at) - _aware(call.started_at)).total_seconds() * 1000))
+            if message.created_at and call.started_at else None,
+            "role": message.role,
+            "message": {"content": message.content, "format": "text"},
+            "created_at": message.created_at.isoformat() if message.created_at else None,
+        }
+        for message in messages
+    ]
+    data = {
+        "campaign_id": str(call.campaign_id) if call.campaign_id else None,
+        "contact_id": str(contact.id) if contact else None,
+        "phone": contact.phone if contact else call.caller_number,
+        "status": call.status,
+        "duration_sec": call.duration_seconds,
+        "call_session_id": str(call.id),
+        "attempt": contact_link.attempts if contact_link else None,
+        "summary": call.summary,
+        "recording_url": call.recording_url,
+        "caller_number": call.caller_number,
+        "callee_number": None,
+        "caller_name": call.caller_name or (contact.name if contact else None),
+        "caller_email": contact.email if contact else None,
+        "agent_name": agent.name if agent else None,
+        "channel": "voice" if call.channel == "phone" else call.channel,
+        "disconnect_reason": call.end_reason,
+        "cost_total": None,
+        "call_latency_ms": None,
+        "started_at": call.started_at.isoformat() if call.started_at else None,
+        "ended_at": call.ended_at.isoformat() if call.ended_at else None,
+        "created_at": call.created_at.isoformat() if call.created_at else None,
+        "post_call_analysis": analysis,
+        "transcripts": transcripts,
+        # Preserve existing backend-specific data for existing consumers.
+        "call_id": str(call.id),
+        "duration_seconds": call.duration_seconds,
+        "end_reason": call.end_reason,
+        "sentiment": call.sentiment,
+        "converted": call.converted,
+        "post_call_extraction": extraction,
+        "transcript": [
+            {"role": message.role, "content": message.content, "interrupted": message.interrupted}
+            for message in messages
+        ],
+    }
+    return {"org_id": str(call.client_id), "data": data}
 
 
 def emit_call_completed(db: Session, call_id: uuid.UUID) -> int:

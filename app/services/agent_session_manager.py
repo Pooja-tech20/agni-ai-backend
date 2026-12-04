@@ -1,17 +1,21 @@
-
 """
-Stop a worker and retain its transcript.
+Manage Agni voice-worker sessions.
+
+Each session runs one worker process.  Where possible the worker is a
+pre-warmed launcher (``warm_worker_launcher``) that has already paid the
+interpreter start and heavy imports; otherwise we fall back to a cold
+``python -m livekit_poc.audio_subscriber`` start.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 from dataclasses import dataclass, field
@@ -23,16 +27,18 @@ from dotenv import load_dotenv
 from livekit import api
 
 from app.voice.voice_registry import get_voice_profile
-from app.services.call_heartbeat import record_worker_heartbeat
-
-
-logger = logging.getLogger(__name__)
 
 
 load_dotenv(".env.local", override=True)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+WARM_LAUNCHER_MODULE = "warm_worker_launcher"
+DEFAULT_WORKER_MODULE = "livekit_poc.audio_subscriber"
+
+# How long to wait for a freshly spawned launcher to signal readiness.
+WARM_READY_TIMEOUT_S = 30.0
 
 
 SUPPORTED_AUTO_RESPONSE_LANGUAGES = {
@@ -56,6 +62,11 @@ class _AgentProcess:
         self._process = process
 
     @property
+    def pid(self) -> int:
+        """Operating-system PID of the session worker process."""
+        return int(self._process.pid)
+
+    @property
     def returncode(self) -> int | None:
         return self._process.poll()
 
@@ -67,6 +78,56 @@ class _AgentProcess:
 
     async def wait(self) -> int:
         return await asyncio.to_thread(self._process.wait)
+
+
+class _WarmSlot:
+    """One pre-started launcher waiting for a session handoff.
+
+    A slot owns a ``warm_worker_launcher`` process whose stdin is still
+    open.  ``handoff()`` writes the single JSON line the launcher expects
+    and closes stdin; after that the launcher process *is* the worker.
+    """
+
+    def __init__(
+        self,
+        process: subprocess.Popen[Any],
+        ready_file: Path,
+    ) -> None:
+        self.process = process
+        self.ready_file = ready_file
+        self.assigned = False
+
+    @property
+    def is_ready(self) -> bool:
+        return self.ready_file.exists()
+
+    @property
+    def is_alive(self) -> bool:
+        return self.process.poll() is None
+
+    def handoff(self, session_env: dict[str, str]) -> None:
+        payload = (
+            json.dumps({"env": session_env}).encode("ascii") + b"\n"
+        )
+
+        stdin = self.process.stdin
+
+        if stdin is None:
+            raise RuntimeError("warm launcher has no stdin pipe")
+
+        stdin.write(payload)
+        stdin.flush()
+        stdin.close()
+        self.assigned = True
+
+    def stop(self) -> None:
+        if self.is_alive:
+            try:
+                self.process.terminate()
+            except ProcessLookupError:
+                pass
+
+        self.ready_file.unlink(missing_ok=True)
 
 
 @dataclass
@@ -86,6 +147,7 @@ class AgentSession:
 
     status: str = "active"
     ended_at: datetime | None = None
+    started_warm: bool = False
 
     # Prevent simultaneous end requests from stopping the worker twice.
     end_lock: asyncio.Lock = field(
@@ -182,6 +244,11 @@ class AgentSessionManager:
     def __init__(self) -> None:
         self.sessions: dict[str, AgentSession] = {}
 
+        # Pre-started launchers.  One is consumed per session; a fresh one
+        # is spawned on demand.  Kept in the manager (not module scope) so
+        # test instances stay isolated.
+        self._standby_slots: list[_WarmSlot] = []
+
     # ----------------------------------------------------------
     # LiveKit configuration
     # ----------------------------------------------------------
@@ -239,6 +306,99 @@ class AgentSessionManager:
         )
 
     # ----------------------------------------------------------
+    # Warm standby helpers
+    # ----------------------------------------------------------
+
+    def _warm_ready_dir(self) -> Path:
+        directory = (
+            Path(tempfile.gettempdir())
+            / "agni-ai"
+            / "warm-slots"
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    async def _spawn_warm_slot(self) -> _WarmSlot | None:
+        """Start one launcher and wait until it reports ready.
+
+        Returns ``None`` if the launcher cannot be started or never
+        becomes ready within ``WARM_READY_TIMEOUT_S``.  Callers should
+        fall back to a cold start in that case.
+        """
+
+        ready_file = (
+            self._warm_ready_dir() / f"{uuid.uuid4().hex}.ready"
+        )
+        ready_file.unlink(missing_ok=True)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "AGNI_WARM_TARGET": DEFAULT_WORKER_MODULE,
+                "AGNI_WARM_READY_FILE": str(ready_file),
+                "PYTHONUNBUFFERED": "1",
+            }
+        )
+
+        try:
+            popen = await asyncio.to_thread(
+                subprocess.Popen,
+                [sys.executable, "-m", WARM_LAUNCHER_MODULE],
+                cwd=str(PROJECT_ROOT),
+                env=env,
+                stdin=subprocess.PIPE,
+            )
+
+        except OSError:
+            ready_file.unlink(missing_ok=True)
+            return None
+
+        slot = _WarmSlot(popen, ready_file)
+        deadline = time.monotonic() + WARM_READY_TIMEOUT_S
+
+        while time.monotonic() < deadline:
+            if slot.is_ready:
+                return slot
+
+            if not slot.is_alive:
+                slot.stop()
+                return None
+
+            await asyncio.sleep(0.05)
+
+        slot.stop()
+        return None
+
+    def _take_ready_slot(self) -> _WarmSlot | None:
+        """Pop a ready, unassigned slot from the standby list, if any."""
+
+        remaining: list[_WarmSlot] = []
+
+        chosen: _WarmSlot | None = None
+
+        for slot in self._standby_slots:
+            if chosen is None and not slot.assigned and slot.is_alive and slot.is_ready:
+                chosen = slot
+            elif slot.is_alive and not slot.assigned:
+                remaining.append(slot)
+            else:
+                # Dead or already-consumed slot: clean up and drop it.
+                slot.stop()
+
+        self._standby_slots = remaining
+        return chosen
+
+    async def _acquire_warm_slot(self) -> _WarmSlot | None:
+        """Return a ready slot, spawning one if none is on standby."""
+
+        slot = self._take_ready_slot()
+
+        if slot is not None:
+            return slot
+
+        return await self._spawn_warm_slot()
+
+    # ----------------------------------------------------------
     # Create session
     # ----------------------------------------------------------
 
@@ -253,9 +413,11 @@ class AgentSessionManager:
         interruption_sensitivity: float = 0.5,
         background_sound: str = "none",
         reminder_enabled: bool = False,
-        reminder_message: str = "",
+        reminder_message: str | None = None,
         reminder_max_reminders: int = 0,
         reminder_interval_seconds: int = 30,
+        end_call_on_silence_enabled: bool = False,
+        silence_timeout_seconds: int = 10,
         functions: list[dict[str, Any]] | None = None,
     ) -> tuple[AgentSession, str]:
         """Validate settings, start one worker and return its token."""
@@ -268,38 +430,63 @@ class AgentSessionManager:
                 "Use auto, english, hindi, hinglish, or marathi."
             )
 
+        # Validate per-session settings before starting either worker path.
         try:
             speech_speed = float(speech_speed)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("speech_speed must be between 0.5 and 2.0") from exc
-
-        if not 0.5 <= speech_speed <= 2.0:
-            raise ValueError("speech_speed must be between 0.5 and 2.0")
-
-        try:
             interruption_sensitivity = float(interruption_sensitivity)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "interruption_sensitivity must be between 0.0 and 1.0"
-            ) from exc
+            raise ValueError("Invalid speech runtime settings.") from exc
 
+        if not 0.5 <= speech_speed <= 2.0:
+            raise ValueError("speech_speed must be between 0.5 and 2.0.")
         if not 0.0 <= interruption_sensitivity <= 1.0:
             raise ValueError(
-                "interruption_sensitivity must be between 0.0 and 1.0"
+                "interruption_sensitivity must be between 0.0 and 1.0."
             )
 
-        background_sound = (background_sound or "none").strip().lower()
-        if background_sound not in {"none", "office", "restaurant", "cafe", "street"}:
-            raise ValueError("Unsupported background_sound")
+        background_sound = (
+            str(background_sound or "none").strip().lower() or "none"
+        )
+        if background_sound not in {
+            "none", "office", "restaurant", "cafe", "street"
+        }:
+            raise ValueError("Unsupported background_sound preset.")
 
-        reminder_max_reminders = int(reminder_max_reminders)
-        reminder_interval_seconds = int(reminder_interval_seconds)
-        if not 0 <= reminder_max_reminders <= 20:
-            raise ValueError("reminder_max_reminders must be between 0 and 20")
-        if not 1 <= reminder_interval_seconds <= 3600:
-            raise ValueError("reminder_interval_seconds must be between 1 and 3600")
-        reminder_message = (reminder_message or "").strip()
-        reminder_enabled = bool(reminder_enabled and reminder_message and reminder_max_reminders > 0)
+        reminder_message = (
+            str(reminder_message or "").strip()
+            or "Are you still there? I'm here if you need any help."
+        )
+        try:
+            reminder_max_reminders = max(
+                0, min(20, int(reminder_max_reminders))
+            )
+            reminder_interval_seconds = max(
+                1, min(3600, int(reminder_interval_seconds))
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid reminder settings.") from exc
+
+        if not isinstance(end_call_on_silence_enabled, bool):
+            raise ValueError("end_call_on_silence_enabled must be boolean.")
+        try:
+            silence_timeout_seconds = int(silence_timeout_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid silence timeout.") from exc
+        if not 1 <= silence_timeout_seconds <= 600:
+            raise ValueError("silence_timeout_seconds must be between 1 and 600.")
+
+        functions = functions or []
+        if not isinstance(functions, list):
+            raise ValueError("functions must be a list.")
+
+        try:
+            functions_json = json.dumps(
+                functions, separators=(",", ":"), ensure_ascii=True
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Function configuration contains non-JSON data."
+            ) from exc
 
         # Resolve the public voice ID to its private provider voice ID.
         selected_voice_id: str | None = None
@@ -338,29 +525,6 @@ class AgentSessionManager:
             selected_voice_id = voice.id
             selected_voice_gender = voice.gender
 
-            # Resolve agent identity using the selected voice display name.
-            if system_prompt:
-                system_prompt = system_prompt.replace(
-                    "{{agent_name}}", voice.name
-                )
-
-            if welcome_message:
-                default_welcome = (
-                    "Hello! Welcome to our customer support. "
-                    "How can I help you today?"
-                )
-
-                if welcome_message.strip() == default_welcome:
-                    welcome_message = (
-                        f"Hello! I am {voice.name}. "
-                        "Welcome to our customer support. "
-                        "How can I help you today?"
-                    )
-                else:
-                    welcome_message = welcome_message.replace(
-                        "{{agent_name}}", voice.name
-                    )
-
         # Validate LiveKit settings before starting the worker.
         _ = self.livekit_url
 
@@ -398,78 +562,83 @@ class AgentSessionManager:
 
         # Each worker receives isolated session configuration.
         # AGNI_* names remain unchanged for worker compatibility.
-        process_env = os.environ.copy()
-
-        process_env.update(
-            {
-                "AGNI_SESSION_ROOM_NAME": room_name,
-                "AGNI_SESSION_PARTICIPANT_IDENTITY": agent_identity,
-                "AGNI_SESSION_LANGUAGE": language,
-                "AGNI_SESSION_SYSTEM_PROMPT": system_prompt or "",
-                "AGNI_SESSION_WELCOME_MESSAGE": welcome_message or "",
-                "AGNI_SESSION_VOICE_ID": provider_voice_id or "",
-                "AGNI_SESSION_VOICE_GENDER": selected_voice_gender or "",
-                "AGNI_SESSION_SPEECH_SPEED": f"{speech_speed:.2f}",
-                "AGNI_SESSION_INTERRUPTION_SENSITIVITY": (
-                    f"{interruption_sensitivity:.2f}"
-                ),
-                "AGNI_SESSION_BACKGROUND_SOUND": background_sound,
-                "AGNI_SESSION_REMINDER_ENABLED": str(reminder_enabled).lower(),
-                "AGNI_SESSION_REMINDER_MESSAGE": reminder_message,
-                "AGNI_SESSION_REMINDER_MAX": str(reminder_max_reminders),
-                "AGNI_SESSION_REMINDER_INTERVAL": str(reminder_interval_seconds),
-                "AGNI_SESSION_CALL_ID": call_id or "",
-                "AGNI_SESSION_FUNCTIONS": json.dumps(functions or [], separators=(",", ":")),
-                "AGNI_SESSION_ID": session_id,
-                "AGNI_SESSION_READY_FILE": str(ready_file),
-                "AGNI_SESSION_RUNTIME_FILE": str(runtime_file),
-                "PYTHONUNBUFFERED": "1",
-            }
-        )
-
-        logger.info(
-            "Launching voice worker: session_id=%s agent_identity=%s background_sound=%s",
-            session_id,
-            agent_identity,
-            process_env["AGNI_SESSION_BACKGROUND_SOUND"],
-        )
+        session_env = {
+            "AGNI_SESSION_ROOM_NAME": room_name,
+            "AGNI_SESSION_PARTICIPANT_IDENTITY": agent_identity,
+            "AGNI_SESSION_LANGUAGE": language,
+            "AGNI_SESSION_SYSTEM_PROMPT": system_prompt or "",
+            "AGNI_SESSION_WELCOME_MESSAGE": welcome_message or "",
+            "AGNI_SESSION_VOICE_ID": provider_voice_id or "",
+            "AGNI_SESSION_VOICE_GENDER": selected_voice_gender or "",
+            "AGNI_SESSION_CALL_ID": call_id or "",
+            "AGNI_SESSION_ID": session_id,
+            "AGNI_SESSION_READY_FILE": str(ready_file),
+            "AGNI_SESSION_RUNTIME_FILE": str(runtime_file),
+            "AGNI_SESSION_SPEECH_SPEED": str(speech_speed),
+            "AGNI_SESSION_INTERRUPTION_SENSITIVITY": str(
+                interruption_sensitivity
+            ),
+            "AGNI_SESSION_BACKGROUND_SOUND": background_sound,
+            "AGNI_SESSION_REMINDER_ENABLED": (
+                "true" if reminder_enabled else "false"
+            ),
+            "AGNI_SESSION_REMINDER_MESSAGE": reminder_message,
+            "AGNI_SESSION_REMINDER_MAX": str(reminder_max_reminders),
+            "AGNI_SESSION_REMINDER_INTERVAL": str(
+                reminder_interval_seconds
+            ),
+            "AGNI_SESSION_FUNCTIONS": functions_json,
+            "AGNI_SESSION_END_CALL_ON_SILENCE": (
+                "true" if end_call_on_silence_enabled else "false"
+            ),
+            "AGNI_SESSION_SILENCE_TIMEOUT_SECONDS": str(
+                silence_timeout_seconds
+            ),
+        }
 
         # Remove stale files before starting a new worker.
         ready_file.unlink(missing_ok=True)
         runtime_file.unlink(missing_ok=True)
 
-        try:
-            popen = await asyncio.to_thread(
-                subprocess.Popen,
-                [
-                    sys.executable,
-                    "-m",
-                    "livekit_poc.audio_subscriber",
-                ],
-                cwd=str(PROJECT_ROOT),
-                env=process_env,
-            )
+        started_warm = False
+        popen: subprocess.Popen[Any] | None = None
 
-        except OSError as exc:
-            raise RuntimeError(
-                f"Could not start the voice worker: {exc}"
-            ) from exc
+        # ---- Warm path ------------------------------------------------
+        warm = await self._acquire_warm_slot()
 
-        # Persist the child PID immediately. If the API restarts, the recovery
-        # loop can distinguish a live worker from an abandoned call.
-        if call_id:
+        if warm is not None:
             try:
-                recorded = record_worker_heartbeat(call_id, popen.pid)
-                if not recorded:
-                    raise RuntimeError(
-                        "Call was finalized before its voice worker could register"
-                    )
-            except Exception:
-                try:
-                    popen.terminate()
-                except OSError:
-                    pass
-                raise
+                # stdin.write can block; never do it on the event loop.
+                await asyncio.to_thread(warm.handoff, session_env)
+                popen = warm.process
+                started_warm = True
+
+            except (BrokenPipeError, OSError, RuntimeError):
+                warm.stop()
+                warm = None
+
+        # ---- Cold fallback -------------------------------------------
+        if popen is None:
+            process_env = os.environ.copy()
+            process_env.update(session_env)
+            process_env["PYTHONUNBUFFERED"] = "1"
+
+            try:
+                popen = await asyncio.to_thread(
+                    subprocess.Popen,
+                    [
+                        sys.executable,
+                        "-m",
+                        DEFAULT_WORKER_MODULE,
+                    ],
+                    cwd=str(PROJECT_ROOT),
+                    env=process_env,
+                )
+
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Could not start the voice worker: {exc}"
+                ) from exc
 
         process = _AgentProcess(popen)
 
@@ -484,6 +653,7 @@ class AgentSessionManager:
             created_at=datetime.now(timezone.utc),
             ready_file=ready_file,
             runtime_file=runtime_file,
+            started_warm=started_warm,
         )
 
         self.sessions[session_id] = session
@@ -574,3 +744,9 @@ class AgentSessionManager:
 
         for session_id in active_ids:
             await self.end_session(session_id)
+
+        # Drop any pre-started launchers that were never handed a session.
+        for slot in self._standby_slots:
+            slot.stop()
+
+        self._standby_slots.clear()

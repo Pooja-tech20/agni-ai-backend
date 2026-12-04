@@ -1,15 +1,27 @@
+"""Resolve and retrieve Knowledge Base context for voice calls.
 
-"""Resolve and retrieve Knowledge Base context for voice calls."""
+Live-call latency rules
+-----------------------
+* Greetings, acknowledgements and other small talk never reach retrieval.
+* Retrieval is time-boxed.  ``resolve_voice_context`` stops starting new
+  network-bound stages (rewrite, embeddings, translation) once its budget
+  is spent, and ``get_voice_knowledge_context_async`` stops waiting after
+  ``timeout_s`` so the LLM starts without knowledge context instead of
+  stalling the whole turn.
+"""
 
+import asyncio
 import logging
+import re
+import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
-import re
-import unicodedata
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.agent import Agent
 from app.models.call import Call
@@ -33,6 +45,10 @@ from app.services.knowledge.query_rewriter import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Longest the LLM may wait for retrieval on a live call.
+# Override with RAG_TIMEOUT_S in settings / .env if you need more.
+RAG_TIMEOUT_S = float(getattr(settings, "RAG_TIMEOUT_S", 1.0))
 
 
 GENERAL_CONVERSATION_QUERIES = frozenset({
@@ -78,6 +94,29 @@ GENERAL_CONVERSATION_QUERIES = frozenset({
     "aap meri madad kaise kar sakti ho",
 })
 
+# Words that carry no knowledge-base question on their own.  A short
+# utterance made ONLY of these ("hello hello", "ok thanks", "haan ji")
+# skips retrieval.  One real word ("hello pricing") keeps retrieval on.
+SMALL_TALK_WORDS = frozenset({
+    # English
+    "hello", "hi", "hey", "hii", "hallo", "ok", "okay", "yes", "yeah",
+    "yep", "no", "nope", "hmm", "alright", "sure", "right", "thanks",
+    "thank", "you", "bye", "goodbye", "good", "morning", "afternoon",
+    "evening", "night", "please", "sorry",
+
+    # Hinglish
+    "namaste", "namaskar", "haan", "han", "ji", "nahi", "nahin",
+    "theek", "thik", "accha", "achha", "shukriya", "dhanyavad",
+
+    # Hindi / Marathi
+    "नमस्ते", "नमस्कार", "हेलो", "हैलो", "हाय", "हां", "हाँ", "जी",
+    "नहीं", "ठीक", "अच्छा", "धन्यवाद", "शुक्रिया", "हो", "नाही",
+    "आभारी",
+})
+
+_SMALL_TALK_MAX_WORDS = 6
+_EDGE_PUNCTUATION = ".,!?;:।'\"“”‘’-–—…"
+
 
 def is_general_conversation(query: str) -> bool:
     """Skip RAG only for unambiguous conversational queries."""
@@ -94,8 +133,18 @@ def is_general_conversation(query: str) -> bool:
         r"\s+", " ", normalized
     )
 
-    return normalized in GENERAL_CONVERSATION_QUERIES
+    if normalized in GENERAL_CONVERSATION_QUERIES:
+        return True
 
+    # Word-based check.  Split on spaces (not \w+) so Devanagari words
+    # are not broken at their vowel signs.
+    words = [w.strip(_EDGE_PUNCTUATION) for w in normalized.split(" ")]
+    words = [w for w in words if w]
+
+    return (
+        0 < len(words) <= _SMALL_TALK_MAX_WORDS
+        and all(w in SMALL_TALK_WORDS for w in words)
+    )
 
 
 @dataclass(frozen=True)
@@ -136,8 +185,37 @@ def resolve_voice_context(
     query: str,
     *,
     conversation_history: list[dict[str, str]] | None = None,
+    budget_s: float | None = None,
 ) -> VoiceKnowledgeContext:
-    """Retrieve knowledge using the call's authorized agent."""
+    """Retrieve knowledge using the call's authorized agent.
+
+    ``budget_s`` caps how long this function keeps starting new
+    network-bound stages.  A stage already running is not interrupted
+    (use ``get_voice_knowledge_context_async`` for a hard wall-clock cap).
+    """
+
+    started = time.monotonic()
+    budget_logged = False
+
+    def out_of_budget() -> bool:
+        nonlocal budget_logged
+
+        if budget_s is None:
+            return False
+
+        if time.monotonic() - started < budget_s:
+            return False
+
+        if not budget_logged:
+            budget_logged = True
+            logger.warning(
+                "[RAG BUDGET] %.2fs spent (budget %.2fs); "
+                "skipping remaining network stages",
+                time.monotonic() - started,
+                budget_s,
+            )
+
+        return True
 
     row = db.execute(
         select(
@@ -169,7 +247,6 @@ def resolve_voice_context(
         return VoiceKnowledgeContext()
 
     # Skip retrieval for recognized conversation-only requests.
-    # Preserve existing general conversation handling.
     if is_general_conversation(query) or should_skip_rag(query):
         logger.info(
             "[RAG ROUTER] route=conversation | retrieval=skipped"
@@ -192,8 +269,11 @@ def resolve_voice_context(
     rewrite_attempted = False
     keyword_attempted = False
 
-    # Stage 0: Context-aware query rewriting.
-    if needs_context_rewrite(query, conversation_history):
+    # Stage 0: Context-aware query rewriting (one LLM call).
+    if (
+        needs_context_rewrite(query, conversation_history)
+        and not out_of_budget()
+    ):
 
         rewrite_attempted = True
 
@@ -233,8 +313,8 @@ def resolve_voice_context(
                 "using original query"
             )
 
-    # Stage 1: Semantic retrieval.
-    if not chunks:
+    # Stage 1: Semantic retrieval (embeddings API call).
+    if not chunks and not out_of_budget():
 
         chunks = retrieve_knowledge(
             db=db,
@@ -251,11 +331,12 @@ def resolve_voice_context(
                 else "semantic"
             )
 
-    # Stage 2: Multilingual translation fallback.
+    # Stage 2: Multilingual translation fallback (LLM + embeddings).
     # Avoid a second rewriting API request in the same turn.
     if (
         not chunks
         and not rewrite_attempted
+        and not out_of_budget()
         and needs_translation(query)
     ):
 
@@ -283,7 +364,7 @@ def resolve_voice_context(
             if chunks:
                 retrieval_method = "translated_keyword"
 
-            else:
+            elif not out_of_budget():
 
                 chunks = retrieve_knowledge(
                     db=db,
@@ -295,7 +376,7 @@ def resolve_voice_context(
                 if chunks:
                     retrieval_method = "translated_semantic"
 
-    # Stage 3: Local keyword fallback.
+    # Stage 3: Local keyword fallback (database only, always cheap).
     # Avoid repeating an identical keyword search.
     if not chunks and not keyword_attempted:
 
@@ -311,7 +392,12 @@ def resolve_voice_context(
 
     # Stage 4: Original query fallback.
     # A rewritten query may fail to retrieve relevant chunks.
-    if not chunks and rewrite_attempted and search_query != query:
+    if (
+        not chunks
+        and rewrite_attempted
+        and search_query != query
+        and not out_of_budget()
+    ):
 
         logger.info(
             "[RAG CONTEXT] rewritten retrieval empty; "
@@ -340,7 +426,6 @@ def resolve_voice_context(
             if chunks:
                 retrieval_method = "original_keyword_fallback"
 
-
     logger.info(
         "Voice RAG retrieval method: %s",
         retrieval_method,
@@ -348,12 +433,11 @@ def resolve_voice_context(
 
     context = build_knowledge_context(chunks)
 
-
-
     logger.info(
-        "Voice RAG retrieval: call=%s chunks=%s",
+        "Voice RAG retrieval: call=%s chunks=%s elapsed=%.0f ms",
         call_id,
         len(chunks),
+        (time.monotonic() - started) * 1000,
     )
 
     return VoiceKnowledgeContext(
@@ -368,6 +452,7 @@ def get_voice_knowledge_context(
     query: str,
     *,
     conversation_history: list[dict[str, str]] | None = None,
+    budget_s: float | None = RAG_TIMEOUT_S,
 ) -> VoiceKnowledgeContext:
     """Retrieve voice knowledge using an independent DB session."""
 
@@ -384,6 +469,7 @@ def get_voice_knowledge_context(
                 call_id=parsed_call_id,
                 query=query,
                 conversation_history=conversation_history,
+                budget_s=budget_s,
             )
 
     except Exception:
@@ -393,5 +479,48 @@ def get_voice_knowledge_context(
         )
 
         return VoiceKnowledgeContext(
+            failed=True,
+        )
+
+
+async def get_voice_knowledge_context_async(
+    call_id: str | None,
+    query: str,
+    *,
+    conversation_history: list[dict[str, str]] | None = None,
+    timeout_s: float | None = None,
+) -> VoiceKnowledgeContext:
+    """Run retrieval in a thread and never wait longer than ``timeout_s``.
+
+    Use this from the voice worker instead of calling
+    ``get_voice_knowledge_context`` directly.  On timeout the LLM starts
+    without knowledge context; the thread finishes in the background.
+    """
+
+    limit = RAG_TIMEOUT_S if timeout_s is None else timeout_s
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                get_voice_knowledge_context,
+                call_id,
+                query,
+                conversation_history=conversation_history,
+                budget_s=limit,
+            ),
+            timeout=limit,
+        )
+
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[RAG TIMEOUT] retrieval exceeded %.2fs; "
+            "continuing without knowledge context",
+            limit,
+        )
+
+        return VoiceKnowledgeContext(
+            enabled=True,
+            context="",
+            chunk_count=0,
             failed=True,
         )

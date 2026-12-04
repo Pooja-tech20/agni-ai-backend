@@ -1,685 +1,489 @@
-"""
-Agni AI - Streaming STT WebSocket Endpoint
-
-Receives continuous raw audio from a client such as the LiveKit
-audio pipeline and forwards it to the streaming Deepgram STT service.
-
-Expected incoming audio:
-    - PCM16 / linear16
-    - 16 kHz
-    - mono
-    - binary WebSocket messages
-
-User-facing language routing:
-
-    English
-        -> Flux
-        -> flux-general-en
-
-    Hindi
-        -> Flux Multilingual
-        -> flux-general-multi
-        -> language_hint=["hi"]
-
-    Hinglish
-        -> Flux Multilingual
-        -> flux-general-multi
-        -> language_hint=["en", "hi"]
-
-    Marathi
-        -> Nova-3
-        -> language="mr"
-
-Automatic multilingual mode:
-
-    auto / multi
-        -> Nova-3 multilingual auto-detection with code-switching
-
-Examples:
-
-    /api/v1/stt/stream?language=english
-
-    /api/v1/stt/stream?language=hindi
-
-    /api/v1/stt/stream?language=hinglish
-
-    /api/v1/stt/stream?language=marathi
-
-Language aliases are also accepted:
-
-    /api/v1/stt/stream?language=en
-
-    /api/v1/stt/stream?language=en-IN
-
-    /api/v1/stt/stream?language=hi
-
-    /api/v1/stt/stream?language=mr
-
-    /api/v1/stt/stream?language=multi
-
-    /api/v1/stt/stream?language=auto
-
-If no language query parameter is supplied,
-DeepgramSTTService uses DEEPGRAM_STT_LANGUAGE
-or defaults to "multi".
-
-The endpoint sends JSON events back to the client:
-
-    {"type": "partial", ...}
-    {"type": "final", ...}
-    {"type": "speech_started", ...}
-    {"type": "utterance_end", ...}
-    {"type": "silence", ...}
-    {"type": "incomplete_speech", ...}
-    {"type": "error", ...}
-"""
-
 from __future__ import annotations
 
+import asyncio
 import hmac
 import inspect
-
-import asyncio
 import logging
-
+import time
+from collections import deque
 from typing import AsyncIterator
 
-from fastapi import (
-    APIRouter,
-    WebSocket,
-    WebSocketDisconnect,
-)
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.config import settings
-from app.services.streaming_stt_service import (
-    DeepgramSTTService,
-)
-
-# Import the module object itself so we can log where Python
-# actually loaded it from. This catches the "edited one file,
-# running another" class of bugs.
-from app.services import (
-    streaming_stt_service as _sts_module,
-)
+from app.services.streaming_stt_service import DeepgramSTTService
+from app.services import streaming_stt_service as _sts_module
 
 
-# ===========================================================================
-# Logging
-# ===========================================================================
+logger = logging.getLogger("stt_api")
 
-logger = logging.getLogger(
-    "stt_api"
-)
-
-
-# ===========================================================================
-# Module-load diagnostics
-# ===========================================================================
-
-try:
-
-    logger.info(
-        "stt.py loaded; streaming_stt_service file = %s",
-        inspect.getfile(_sts_module),
-    )
-
-    logger.info(
-        "DeepgramSTTService defined at = %s",
-        inspect.getsourcefile(
-            DeepgramSTTService
-        ),
-    )
-
-except Exception:
-
-    logger.exception(
-        "Unable to resolve streaming_stt_service module path."
-    )
-
-
-# ===========================================================================
-# Router
-# ===========================================================================
-
-router = APIRouter(
-    prefix="/stt",
-    tags=["stt"],
-)
-
-
-# ===========================================================================
-# Audio queue sentinel
-# ===========================================================================
+router = APIRouter(prefix="/stt", tags=["stt"])
 
 _SENTINEL = object()
 
-
-# ===========================================================================
-# Supported canonical Deepgram language modes
-# ===========================================================================
+# A dead Deepgram session is replaced when the next microphone audio
+# arrives (never while idle, so a closed browser tab does not cause a
+# reconnect loop or billed silence).  Restarts are capped so a permanent
+# failure (bad key, no network) still closes the socket.
+MAX_RESTARTS = 5
+RESTART_WINDOW_S = 60.0
+RESTART_CANCEL_TIMEOUT_S = 3.0
 
 SUPPORTED_LANGUAGE_MODES = {
-    "english",
-    "hindi",
-    "hinglish",
-    "marathi",
-    "multi",
+    "english", "hindi", "hinglish", "marathi", "multi"
+}
+
+LANGUAGE_ALIASES = {
+    "en": "english",
+    "en-in": "english",
+    "english": "english",
+    "hi": "hindi",
+    "hindi": "hindi",
+    "hinglish": "hinglish",
+    "mr": "marathi",
+    "marathi": "marathi",
+    "auto": "multi",
+    "multi": "multi",
 }
 
 
-# ===========================================================================
-# Streaming STT WebSocket
-# ===========================================================================
+try:
+    logger.info("STT endpoint loaded from: %s", __file__)
+    logger.info(
+        "Streaming STT service loaded from: %s",
+        inspect.getfile(_sts_module),
+    )
+    logger.info(
+        "DeepgramSTTService source: %s",
+        inspect.getsourcefile(DeepgramSTTService),
+    )
+except Exception:
+    logger.exception("Unable to inspect STT module paths")
 
-@router.websocket(
-    "/stream"
-)
-async def stt_stream(
-    websocket: WebSocket,
-) -> None:
-    """
-    Stream audio from a WebSocket client into Deepgram STT.
 
-    Expected audio:
+def _swallow_task_result(task: asyncio.Task) -> None:
+    """Retrieve a replaced task's outcome so asyncio does not warn."""
+    if not task.cancelled():
+        task.exception()
 
-        Sample rate : 16 kHz
-        Channels    : 1
-        Encoding    : linear16 / PCM16
 
-    Recommended user-facing query values:
-
-        ?language=english
-
-        ?language=hindi
-
-        ?language=hinglish
-
-        ?language=marathi
-
-    Canonical values also work:
-
-        ?language=en-IN
-
-        ?language=hi
-
-        ?language=mr
-
-        ?language=multi
-
-        ?language=auto  (automatic multilingual detection)
-    """
-
-    # -----------------------------------------------------------------------
-    # Read optional language from WebSocket query string
-    # -----------------------------------------------------------------------
+@router.websocket("/stream")
+async def stt_stream(websocket: WebSocket) -> None:
+    connection_id = f"{id(websocket):x}"
+    started_at = time.monotonic()
 
     requested_language = (
-        websocket.query_params.get(
-            "language"
-        )
+        websocket.query_params.get("language") or ""
+    ).strip().lower()
+
+    language = (
+        LANGUAGE_ALIASES.get(requested_language)
+        if requested_language
+        else None
     )
 
-    language_aliases = {
-        # English
-        "en": "english",
-        "en-in": "english",
-        "english": "english",
+    # Validate token before accepting the connection.
+    expected_token = settings.STT_INTERNAL_TOKEN
 
-        # Hindi
-        "hi": "hindi",
-        "hindi": "hindi",
+    if expected_token:
+        supplied_token = websocket.query_params.get("token") or ""
 
-        # Hinglish
-        "hinglish": "hinglish",
-
-        # Marathi
-        "mr": "marathi",
-        "marathi": "marathi",
-
-        # Automatic multilingual detection; multi remains a backward-compatible alias.
-        "auto": "multi",
-        "multi": "multi",
-    }
-
-    if requested_language is not None:
-
-        requested_language = (
-            requested_language.strip()
-        )
-
-        if requested_language:
-
-            requested_language = (
-                language_aliases.get(
-                    requested_language.lower(),
-                    requested_language,
-                )
+        if not hmac.compare_digest(supplied_token, expected_token):
+            logger.warning(
+                "[%s] Rejected STT connection: invalid token",
+                connection_id,
             )
-
-        else:
-
-            requested_language = None
-
-    # -----------------------------------------------------------------------
-    # Accept WebSocket
-    # -----------------------------------------------------------------------
-
-    # Only the agent subprocess (which knows STT_INTERNAL_TOKEN) may connect.
-    if settings.STT_INTERNAL_TOKEN:
-        supplied = websocket.query_params.get("token") or ""
-        if not hmac.compare_digest(supplied, settings.STT_INTERNAL_TOKEN):
             await websocket.close(code=1008)
             return
 
-    await websocket.accept()
-
-    client_connected = True
-
-    # -----------------------------------------------------------------------
-    # Validate requested language
-    # -----------------------------------------------------------------------
-
-    if (
-        requested_language is not None
-        and requested_language
-        not in SUPPORTED_LANGUAGE_MODES
-    ):
-
-        supported = ", ".join(
-            sorted(
-                SUPPORTED_LANGUAGE_MODES
-            )
-        )
-
-        logger.warning(
-            "Unsupported STT language "
-            "mode requested: %s",
-            requested_language,
-        )
-
-        try:
-
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "message": (
-                        "Unsupported STT language "
-                        f"mode: {requested_language}. "
-                        f"Supported modes: {supported}."
-                    ),
-                }
-            )
-
-        except Exception:
-
-            pass
-
-        try:
-
-            await websocket.close(
-                code=1008
-            )
-
-        except Exception:
-
-            pass
-
+    if requested_language and language is None:
+        await websocket.accept()
+        await websocket.send_json({
+            "type": "error",
+            "message": (
+                f"Unsupported language '{requested_language}'. "
+                f"Supported: {', '.join(sorted(SUPPORTED_LANGUAGE_MODES))}"
+            ),
+        })
+        await websocket.close(code=1008)
         return
 
-    # -----------------------------------------------------------------------
-    # Connection logging
-    # -----------------------------------------------------------------------
+    await websocket.accept()
 
     logger.info(
-        "Streaming STT WebSocket connected."
+        "[%s] STT WebSocket connected | language=%s | client=%s",
+        connection_id,
+        language or "configured-default",
+        websocket.client,
     )
 
-    if requested_language:
+    audio_queue: asyncio.Queue = asyncio.Queue(maxsize=500)
 
-        logger.info(
-            "Requested STT language mode: %s",
-            requested_language,
-        )
+    client_connected = True
+    closing = False
+    needs_restart = False
+    stt_task: asyncio.Task | None = None
+    stt_generation = 0
+    restart_times: deque[float] = deque()
 
-    else:
+    received_chunks = 0
+    received_bytes = 0
+    last_audio_log = time.monotonic()
 
-        logger.info(
-            "No STT language query supplied; "
-            "using configured default."
-        )
-
-    # -----------------------------------------------------------------------
-    # Audio queue
-    # -----------------------------------------------------------------------
-
-    audio_queue: asyncio.Queue[
-        bytes | object
-    ] = asyncio.Queue()
-
-    # -----------------------------------------------------------------------
-    # Audio generator
-    # -----------------------------------------------------------------------
-
-    async def audio_generator(
-    ) -> AsyncIterator[bytes]:
-        """
-        Convert queued WebSocket audio into
-        an asynchronous Deepgram audio stream.
-        """
+    async def audio_generator() -> AsyncIterator[bytes]:
+        """Yield queued PCM audio to the Deepgram service."""
 
         while True:
+            item = await audio_queue.get()
 
-            chunk = (
-                await audio_queue.get()
-            )
+            try:
+                if item is _SENTINEL:
+                    logger.info(
+                        "[%s] Audio generator received shutdown signal",
+                        connection_id,
+                    )
+                    return
 
-            if chunk is _SENTINEL:
-                return
+                if not isinstance(item, bytes) or not item:
+                    continue
 
-            if not chunk:
-                continue
+                yield item
 
-            yield chunk  # type: ignore[misc]
+            finally:
+                audio_queue.task_done()
 
-    # -----------------------------------------------------------------------
-    # Deepgram -> WebSocket callback
-    # -----------------------------------------------------------------------
-
-    async def on_transcript(
-        payload: dict,
-    ) -> None:
-        """
-        Forward Deepgram transcript and VAD
-        events to the WebSocket client.
-        """
+    async def send_to_client(payload: dict) -> None:
+        """Send one event to the voice worker (no restart logic)."""
 
         nonlocal client_connected
 
         if not client_connected:
+            logger.debug(
+                "[%s] Client disconnected; dropping event %s",
+                connection_id,
+                payload.get("type", "unknown"),
+            )
             return
 
         try:
+            await websocket.send_json(payload)
 
-            await websocket.send_json(
-                payload
-            )
-
-        except WebSocketDisconnect:
-
+        except (WebSocketDisconnect, RuntimeError):
             client_connected = False
-
             logger.info(
-                "STT WebSocket client disconnected "
-                "before event could be sent."
-            )
-
-        except RuntimeError:
-
-            client_connected = False
-
-            logger.debug(
-                "STT WebSocket already closed; "
-                "dropping event."
+                "[%s] WebSocket unavailable while sending STT event",
+                connection_id,
             )
 
         except Exception:
-
             client_connected = False
-
-            logger.debug(
-                "Unable to send STT event because "
-                "the WebSocket client disconnected.",
-                exc_info=True,
+            logger.exception(
+                "[%s] Failed to send STT event",
+                connection_id,
             )
 
-    # -----------------------------------------------------------------------
-    # Deepgram streaming task
-    # -----------------------------------------------------------------------
+    async def on_transcript(payload: dict) -> None:
+        """Forward normalized Deepgram events to the caller."""
 
-    stt_task: asyncio.Task | None = None
+        nonlocal needs_restart
+
+        event_type = payload.get("type", "unknown")
+        transcript = payload.get("transcript", "")
+
+        logger.info(
+            "[%s] STT EVENT | type=%s | transcript=%r | backend=%s",
+            connection_id,
+            event_type,
+            transcript,
+            payload.get("stt_backend", "unknown"),
+        )
+
+        if event_type == "error" and not closing:
+            # The Deepgram session is unhealthy (for example the 1011
+            # idle timeout).  Replace it when the next audio arrives.
+            needs_restart = True
+            logger.warning(
+                "[%s] Deepgram reported an error; session will be "
+                "replaced on the next audio chunk",
+                connection_id,
+            )
+
+        await send_to_client(payload)
+
+    def make_callback(generation: int):
+        async def callback(payload: dict) -> None:
+            # Events from a session that was already replaced are stale.
+            if generation != stt_generation:
+                return
+            await on_transcript(payload)
+
+        return callback
+
+    async def run_stt(generation: int) -> None:
+        logger.info(
+            "[%s] Deepgram task started | generation=%d",
+            connection_id,
+            generation,
+        )
+
+        stt = DeepgramSTTService(
+            samplerate=16_000,
+            language=language,
+        )
+
+        logger.info(
+            "[%s] Deepgram initialized | mode=%s | backend=%s | "
+            "model=%s | language=%s",
+            connection_id,
+            stt.language_mode,
+            stt.backend,
+            stt.model,
+            stt.language,
+        )
+
+        await stt.stream_audio_chunks(
+            audio_gen=audio_generator(),
+            on_transcript=make_callback(generation),
+            trailing_wait_s=2.0,
+            encoding="linear16",
+            sample_rate=16_000,
+            channels=1,
+        )
+
+        logger.info(
+            "[%s] Deepgram stream_audio_chunks finished | generation=%d",
+            connection_id,
+            generation,
+        )
+
+    def on_stt_done(task: asyncio.Task) -> None:
+        nonlocal needs_restart
+
+        if task is not stt_task or closing or task.cancelled():
+            return
+
+        exception = task.exception()
+
+        if exception is not None:
+            logger.error(
+                "[%s] Deepgram task failed: %s",
+                connection_id,
+                exception,
+            )
+        else:
+            logger.warning(
+                "[%s] Deepgram task ended while the client is connected",
+                connection_id,
+            )
+
+        needs_restart = True
+
+    def start_stt() -> None:
+        nonlocal stt_task, stt_generation
+
+        stt_generation += 1
+
+        task = asyncio.create_task(
+            run_stt(stt_generation),
+            name=f"deepgram-stt-{connection_id}-{stt_generation}",
+        )
+        task.add_done_callback(on_stt_done)
+        stt_task = task
+
+    async def restart_stt(reason: str) -> None:
+        nonlocal stt_task, needs_restart
+
+        now = time.monotonic()
+
+        while restart_times and now - restart_times[0] > RESTART_WINDOW_S:
+            restart_times.popleft()
+
+        if len(restart_times) >= MAX_RESTARTS:
+            raise RuntimeError(
+                f"Deepgram restarted {MAX_RESTARTS} times in "
+                f"{RESTART_WINDOW_S:.0f}s; giving up"
+            )
+
+        restart_times.append(now)
+
+        logger.warning(
+            "[%s] Restarting Deepgram | reason=%s",
+            connection_id,
+            reason,
+        )
+
+        old = stt_task
+        stt_task = None
+
+        if old is not None:
+            old.add_done_callback(_swallow_task_result)
+
+            if not old.done():
+                old.cancel()
+                await asyncio.wait(
+                    {old},
+                    timeout=RESTART_CANCEL_TIMEOUT_S,
+                )
+
+        needs_restart = False
+        start_stt()
 
     try:
-
-        # ---------------------------------------------------------------
-        # Construct DeepgramSTTService with unswallowable diagnostics.
-        # ---------------------------------------------------------------
-
-        logger.info(
-            "About to construct DeepgramSTTService "
-            "(requested_language=%r)",
-            requested_language,
-        )
-
-        try:
-
-            stt = DeepgramSTTService(
-                samplerate=16_000,
-                language=requested_language,
-            )
-
-        except Exception:
-
-            logger.exception(
-                "DeepgramSTTService construction FAILED"
-            )
-
-            if client_connected:
-
-                try:
-
-                    await websocket.send_json(
-                        {
-                            "type": "error",
-                            "message": (
-                                "STT initialization failed. "
-                                "Check server logs."
-                            ),
-                        }
-                    )
-
-                except Exception:
-
-                    client_connected = False
-
-            try:
-
-                await websocket.close()
-
-            except Exception:
-
-                pass
-
-            return
-
-        logger.info(
-            "DeepgramSTTService constructed: "
-            "language=%s backend=%s model=%s",
-            stt.language,
-            getattr(stt, "backend", "?"),
-            getattr(stt, "model", "?"),
-        )
-
-        logger.info(
-            "Deepgram STT language mode: %s",
-            stt.language,
-        )
-
-        # ---------------------------------------------------------------
-        # Instrumented STT task wrapper so failures are never silent.
-        # ---------------------------------------------------------------
-
-        async def _run_stt() -> None:
-
-            logger.info(
-                "STT task: entering stream_audio_chunks"
-            )
-
-            try:
-
-                await stt.stream_audio_chunks(
-                    audio_gen=audio_generator(),
-                    on_transcript=on_transcript,
-                    trailing_wait_s=2.0,
-                    encoding="linear16",
-                    sample_rate=16_000,
-                    channels=1,
-                )
-
-                logger.info(
-                    "STT task: stream_audio_chunks returned normally"
-                )
-
-            except asyncio.CancelledError:
-
-                logger.info(
-                    "STT task: cancelled"
-                )
-
-                raise
-
-            except Exception:
-
-                logger.exception(
-                    "STT task: crashed"
-                )
-
-                raise
-
-        stt_task = asyncio.create_task(
-            _run_stt()
-        )
-
-        # ---------------------------------------------------------------
-        # Receive continuous audio from WebSocket client
-        # ---------------------------------------------------------------
+        start_stt()
 
         while True:
+            message = await websocket.receive()
 
-            try:
-
-                audio_chunk = (
-                    await websocket.receive_bytes()
-                )
-
-            except WebSocketDisconnect:
-
+            if message.get("type") == "websocket.disconnect":
                 client_connected = False
-
                 logger.info(
-                    "Streaming STT "
-                    "WebSocket disconnected."
+                    "[%s] Client disconnected",
+                    connection_id,
                 )
-
                 break
 
-            if audio_chunk:
+            audio_chunk = message.get("bytes")
 
-                logger.info(
-                    "STT API received audio chunk: %d bytes",
+            if audio_chunk is None:
+                # Ignore text messages but log them for diagnosis.
+                text_message = message.get("text")
+                if text_message is not None:
+                    logger.debug(
+                        "[%s] Ignoring WebSocket text message: %r",
+                        connection_id,
+                        text_message[:200],
+                    )
+                continue
+
+            if not audio_chunk:
+                continue
+
+            if needs_restart:
+                await restart_stt("previous Deepgram session ended")
+
+            received_chunks += 1
+            received_bytes += len(audio_chunk)
+
+            if len(audio_chunk) % 2 != 0:
+                logger.warning(
+                    "[%s] Odd PCM16 chunk size: %d bytes",
+                    connection_id,
                     len(audio_chunk),
                 )
 
-                await audio_queue.put(
-                    audio_chunk
+            now = time.monotonic()
+
+            if received_chunks == 1 or now - last_audio_log >= 2:
+                logger.info(
+                    "[%s] AUDIO RECEIVED | chunks=%d | bytes=%d | "
+                    "chunk_size=%d | elapsed=%.2fs | queue=%d",
+                    connection_id,
+                    received_chunks,
+                    received_bytes,
+                    len(audio_chunk),
+                    now - started_at,
+                    audio_queue.qsize(),
                 )
-
-    # -----------------------------------------------------------------------
-    # Configuration errors
-    # -----------------------------------------------------------------------
-
-    except RuntimeError as exc:
-
-        logger.error(
-            "STT configuration error: %s",
-            exc,
-        )
-
-        if client_connected:
+                last_audio_log = now
 
             try:
-
-                await websocket.send_json(
-                    {
-                        "type": "error",
-                        "message": str(
-                            exc
-                        ),
-                    }
+                audio_queue.put_nowait(audio_chunk)
+            except asyncio.QueueFull:
+                logger.error(
+                    "[%s] Audio queue full; dropping incoming audio",
+                    connection_id,
                 )
+                await send_to_client({
+                    "type": "error",
+                    "message": "STT audio queue is full",
+                })
 
-            except Exception:
-
-                client_connected = False
-
-    # -----------------------------------------------------------------------
-    # Unexpected errors
-    # -----------------------------------------------------------------------
+    except WebSocketDisconnect:
+        client_connected = False
+        logger.info("[%s] WebSocket disconnected", connection_id)
 
     except Exception as exc:
-
         logger.exception(
-            "Unhandled streaming STT error."
+            "[%s] STT endpoint failed",
+            connection_id,
         )
 
         if client_connected:
-
-            try:
-
-                await websocket.send_json(
-                    {
-                        "type": "error",
-                        "message": str(
-                            exc
-                        ),
-                    }
-                )
-
-            except Exception:
-
-                client_connected = False
-
-    # -----------------------------------------------------------------------
-    # Shutdown
-    # -----------------------------------------------------------------------
+            await send_to_client({
+                "type": "error",
+                "message": str(exc),
+            })
 
     finally:
+        closing = True
 
-        # Prevent Deepgram trailing events from attempting
-        # to send to a disconnected WebSocket client.
-        client_connected = False
-
-        # Tell audio generator that input has ended.
-        await audio_queue.put(
-            _SENTINEL
+        logger.info(
+            "[%s] Shutting down STT | received_chunks=%d | "
+            "received_bytes=%d",
+            connection_id,
+            received_chunks,
+            received_bytes,
         )
 
-        # Allow Deepgram session to finalize.
-        if stt_task is not None:
+        # Do not disable client_connected until Deepgram has had a chance
+        # to deliver its final transcript.
+        task = stt_task
 
+        if task is not None and not task.done():
             try:
+                try:
+                    audio_queue.put_nowait(_SENTINEL)
+                except asyncio.QueueFull:
+                    # Consumer is dead or far behind: make room.
+                    try:
+                        audio_queue.get_nowait()
+                        audio_queue.task_done()
+                    except asyncio.QueueEmpty:
+                        pass
+                    audio_queue.put_nowait(_SENTINEL)
 
-                await stt_task
-
-            except asyncio.CancelledError:
-
-                pass
-
-            except Exception:
-
-                logger.exception(
-                    "Streaming STT task "
-                    "stopped with an error."
+                await asyncio.wait_for(
+                    task,
+                    timeout=8.0,
                 )
 
-        # Close WebSocket if necessary.
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[%s] STT shutdown timed out; cancelling task",
+                    connection_id,
+                )
+                task.cancel()
+                await asyncio.gather(
+                    task,
+                    return_exceptions=True,
+                )
+
+            except Exception:
+                logger.exception(
+                    "[%s] Error while finalizing Deepgram",
+                    connection_id,
+                )
+
+        elif task is not None:
+            try:
+                task.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception(
+                    "[%s] Deepgram task ended with an error",
+                    connection_id,
+                )
+
+        client_connected = False
+
         try:
-
             await websocket.close()
-
         except Exception:
-
             pass
 
         logger.info(
-            "Streaming STT WebSocket closed."
+            "[%s] STT WebSocket closed | duration=%.2fs",
+            connection_id,
+            time.monotonic() - started_at,
         )

@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.services.dialer import dial_tick
 from app.services.webhook_service import deliver_due
+from app.services.agent_webhook_service import deliver_agent_due
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +20,9 @@ def _dial_once() -> int:
 
 def _deliver_once() -> int:
     with SessionLocal() as db:
-        return deliver_due(db)
+        organization_deliveries = deliver_due(db)
+        agent_deliveries = deliver_agent_due(db)
+        return organization_deliveries + agent_deliveries
 
 
 async def _loop(name: str, fn, interval: float) -> None:
