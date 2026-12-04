@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import hmac
@@ -129,6 +129,7 @@ async def stt_stream(websocket: WebSocket) -> None:
     received_chunks = 0
     received_bytes = 0
     last_audio_log = time.monotonic()
+    audio_log_interval = 5.0
 
     async def audio_generator() -> AsyncIterator[bytes]:
         """Yield queued PCM audio to the Deepgram service."""
@@ -373,7 +374,7 @@ async def stt_stream(websocket: WebSocket) -> None:
 
             now = time.monotonic()
 
-            if received_chunks == 1 or now - last_audio_log >= 2:
+            if received_chunks == 1 or now - last_audio_log >= audio_log_interval:
                 logger.info(
                     "[%s] AUDIO RECEIVED | chunks=%d | bytes=%d | "
                     "chunk_size=%d | elapsed=%.2fs | queue=%d",

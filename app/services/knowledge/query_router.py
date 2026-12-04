@@ -1,4 +1,3 @@
-
 """Conservative local routing for voice knowledge retrieval."""
 
 from __future__ import annotations
@@ -134,7 +133,49 @@ ACKNOWLEDGEMENT_PATTERN = re.compile(
     rf"(?: (?:{_ACKNOWLEDGEMENT_ALTERNATIVES}))*"
 )
 
+# Complete questions about the assistant's own identity.
+# Mixed or business-specific requests must retain retrieval.
 
+AGENT_IDENTITY_QUERIES = frozenset({
+    # English
+    "what is your name",
+    "what's your name",
+    "may i know your name",
+    "can you tell me your name",
+    "tell me your name",
+    "who are you",
+    "what should i call you",
+
+    # Hindi
+    "आपका नाम क्या है",
+    "तुम्हारा नाम क्या है",
+    "आप कौन हैं",
+    "तुम कौन हो",
+    "अपना नाम बताइए",
+    "अपना नाम बताओ",
+
+    # Marathi
+    "तुमचं नाव काय आहे",
+    "तुमचे नाव काय आहे",
+    "तुमचं नाव काय",
+    "तुझं नाव काय आहे",
+    "तुझे नाव काय आहे",
+    "तुम्ही कोण आहात",
+    "तू कोण आहेस",
+    "तुमचं नाव सांगा",
+    "तुमचे नाव सांगा",
+
+    # Hinglish
+    "aapka naam kya hai",
+    "apka naam kya hai",
+    "tumhara naam kya hai",
+    "aap ka naam kya hai",
+    "aap kaun ho",
+    "aap kaun hain",
+    "tum kaun ho",
+    "apna naam batao",
+    "apna naam bataiye",
+})
 # Requests about information from the current conversation.
 PERSONAL_RECALL_QUERIES = frozenset({
     # English
@@ -401,7 +442,7 @@ def is_conversational_greeting(query: str) -> bool:
     normalized = normalize_query(query)
 
     normalized = re.sub(
-        r"[,.;!।]+",
+        r"[,.;!?।]+",
         " ",
         normalized,
     )
@@ -508,6 +549,71 @@ def is_personal_detail(query: str) -> bool:
     )
 
 
+
+# Only entire identity requests with optional polite introductory phrases.
+_IDENTITY_REQUEST_PATTERN = re.compile(
+    r"(?:(?:please|first|first of all|okay|ok) )*"
+    r"(?:tell me your name|what is your name|what's your name|who are you)"
+    r"(?: please)?"
+)
+_MARATHI_IDENTITY_PATTERN = re.compile(
+    r"(?:(?:सगळ्यात पहिले|सर्वात पहिले|सर्वप्रथम|आधी|पहिले|कृपया|मला) )*"
+    r"(?:तुझं|तुझे|तुमचं|तुमचे) नाव (?:सांग|सांगा|सांगशील का|सांगाल का|काय आहे|काय)"
+)
+_HINDI_IDENTITY_PATTERN = re.compile(
+    r"(?:(?:पहले|सबसे पहले|कृपया|मुझे) )*"
+    r"(?:अपना|आपका|तुम्हारा) नाम (?:बताओ|बताइए|बताएं|क्या है)"
+)
+
+
+def is_agent_identity_request(query: str) -> bool:
+    normalized = normalize_query(query)
+    return normalized in AGENT_IDENTITY_QUERIES or any(
+        pattern.fullmatch(normalized)
+        for pattern in (
+            _IDENTITY_REQUEST_PATTERN,
+            _MARATHI_IDENTITY_PATTERN,
+            _HINDI_IDENTITY_PATTERN,
+        )
+    )
+
+def is_conversation_recall(query: str) -> bool:
+    normalized = normalize_query(query)
+
+    if normalized in PERSONAL_RECALL_QUERIES:
+        return True
+
+    patterns = (
+        # English
+        r"what (?:was|is) the first question i asked(?: you)?",
+        r"what did i ask(?: you)? (?:first|initially)",
+        r"what was my first question",
+
+        # Marathi
+        r"मी (?:तुला |तुम्हाला )?"
+        r"(?:सगळ्यात पहिला|सर्वात पहिला|पहिला) "
+        r"प्रश्न (?:कोणता|कुठला|काय) विचारला(?: होता)?",
+
+        r"मी (?:तुला |तुम्हाला )?"
+        r"(?:कोणता|कुठला|काय) प्रश्न विचारला(?: होता)? "
+        r"(?:सगळ्यात पहिले|सर्वात पहिले|पहिले)",
+
+        # Hindi
+        r"मैंने (?:आपसे |तुमसे )?"
+        r"(?:सबसे पहले|पहले) क्या पूछा(?: था)?",
+
+        r"मेरा पहला सवाल क्या था",
+
+        # Hinglish
+        r"maine (?:aapse |tumse )?"
+        r"(?:sabse pehle|pehle) kya pucha(?: tha)?",
+    )
+
+    return any(
+        re.fullmatch(pattern, normalized)
+        for pattern in patterns
+    )
+
 def classify_query(query: str) -> QueryRoute:
     """
     Identify clearly conversation-only requests.
@@ -526,8 +632,12 @@ def classify_query(query: str) -> QueryRoute:
     if is_conversational_acknowledgement(query):
         return QueryRoute.CONVERSATION
 
+    # Agent identity is already available in the system prompt.
+    if is_agent_identity_request(query):
+        return QueryRoute.CONVERSATION
+
     # Recall information from the current conversation.
-    if normalized in PERSONAL_RECALL_QUERIES:
+    if is_conversation_recall(query):
         return QueryRoute.CONVERSATION
 
     # Simple personal introductions.

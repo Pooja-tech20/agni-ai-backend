@@ -124,9 +124,16 @@ def generate_embeddings(
         ) from exc
 
 
+@lru_cache(maxsize=256)
+def _cached_query_embedding(
+    text: str,
+) -> tuple[float, ...]:
+    return tuple(generate_embeddings([text])[0])
+
+
 def generate_embedding(
     text: str,
 ) -> list[float]:
-    """Generate a single embedding."""
+    """Generate or reuse a validated query embedding."""
 
-    return generate_embeddings([text])[0]
+    return list(_cached_query_embedding(text.strip()))
