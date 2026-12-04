@@ -378,6 +378,7 @@ async def process_ai_responses(
         transcript, utterance_ready_at, last_final_at = (
             await response_queue.get()
         )
+        queue_dequeued_at = time.perf_counter()
 
         llm_task: asyncio.Task | None = None
         memory_user = ""
@@ -451,6 +452,9 @@ async def process_ai_responses(
             first_llm_chunk_at: float | None = None
             llm_completed_at: float | None = None
 
+            rag_latency_ms: float | None = None
+            llm_request_started_at: float | None = None
+
             response_chunks: list[str] = []
             text_queue: asyncio.Queue[str | None] = asyncio.Queue()
             end_call_requested = asyncio.Event()
@@ -477,6 +481,8 @@ async def process_ai_responses(
             async def produce_llm_text() -> None:
                 nonlocal first_llm_chunk_at
                 nonlocal llm_completed_at
+                nonlocal rag_latency_ms
+                nonlocal llm_request_started_at
 
                 try:
                     rag_started_at = time.perf_counter()
@@ -516,6 +522,8 @@ async def process_ai_responses(
                             )
                             end_call_requested.set()
                         return result
+
+                    llm_request_started_at = time.perf_counter()
 
                     llm_stream = llm_provider.stream_response(
                         transcript,
@@ -721,6 +729,8 @@ async def process_ai_responses(
             # Wait for LiveKit playback to finish
             # -----------------------------------------------------------
 
+            playout_wait_started_at = time.perf_counter()
+
             try:
                 await audio_output.wait_for_playout()
             except Exception:
@@ -730,6 +740,8 @@ async def process_ai_responses(
                     "Audio playout failed after End Call execution; "
                     "continuing with call teardown"
                 )
+
+            playout_wait_completed_at = time.perf_counter()
 
             if await finish_requested_end_call():
                 break
@@ -766,6 +778,52 @@ async def process_ai_responses(
             metrics["assistant_turns"] += 1
             metrics["turns"].append(
                 {
+                    "user_transcript": transcript,
+                    "final_to_turn_ready_ms": (
+                        (utterance_ready_at - last_final_at) * 1000
+                        if last_final_at is not None else None
+                    ),
+                    "queue_wait_ms": (
+                        (queue_dequeued_at - utterance_ready_at) * 1000
+                    ),
+                    "worker_preparation_ms": (
+                        (worker_started_at - queue_dequeued_at) * 1000
+                    ),
+                    "rag_latency_ms": rag_latency_ms,
+                    "llm_first_text_ms": (
+                        (first_llm_chunk_at - llm_request_started_at) * 1000
+                        if first_llm_chunk_at is not None
+                        and llm_request_started_at is not None else None
+                    ),
+                    "llm_generation_ms": (
+                        (llm_completed_at - llm_request_started_at) * 1000
+                        if llm_request_started_at is not None else None
+                    ),
+                    "tts_first_audio_ms": (
+                        (first_tts_chunk_at - tts_started_at) * 1000
+                        if first_tts_chunk_at is not None else None
+                    ),
+                    "first_text_to_audio_ms": (
+                        (first_tts_chunk_at - first_llm_chunk_at) * 1000
+                        if first_tts_chunk_at is not None
+                        and first_llm_chunk_at is not None else None
+                    ),
+                    "turn_to_first_audio_ms": (
+                        (first_tts_chunk_at - utterance_ready_at) * 1000
+                        if first_tts_chunk_at is not None else None
+                    ),
+                    "final_to_first_audio_ms": (
+                        (first_tts_chunk_at - last_final_at) * 1000
+                        if first_tts_chunk_at is not None
+                        and last_final_at is not None else None
+                    ),
+                    "playout_wait_ms": (
+                        (playout_wait_completed_at - playout_wait_started_at) * 1000
+                    ),
+                    "streaming_overlap_ms": (
+                        max(0.0, llm_completed_at - first_tts_chunk_at) * 1000
+                        if first_tts_chunk_at is not None else None
+                    ),
                     "response_text": response_text,
                     "memory_history_turns": history_turns,
                     "memory_history_estimated_tokens": history_tokens,
@@ -782,6 +840,7 @@ async def process_ai_responses(
                     ),
                 }
             )
+            save_metrics()
 
             print(f"TTS chunks: {chunk_count}")
             print(f"TTS audio bytes: {total_audio_bytes}")
@@ -1117,6 +1176,7 @@ async def receive_stt_events(
                 await dispatch_utterance("speech_final")
 
         elif event_type == "speech_started":
+
             if last_activity is not None:
                 last_activity[0] = time.monotonic()
             turn_dispatched = False
@@ -1154,6 +1214,7 @@ async def receive_stt_events(
                 last_final_at = None
 
         elif event_type == "silence":
+
             final_transcript_parts.clear()
             last_final_at = None
             turn_dispatched = False

@@ -1314,9 +1314,9 @@ class DeepgramSTTService:
             "sample_rate": sample_rate,
             "channels": channels,
             "interim_results": True,
-            "utterance_end_ms": "1500",
+            "utterance_end_ms": "1000",
             "vad_events": True,
-            "endpointing": 500,
+            "endpointing": 300,
             "smart_format": True,
             "keyterm": keyterms,
         }

@@ -130,6 +130,8 @@ without changing the existing LiveKit/STT/LLM/TTS flow.
 """
 
 from __future__ import annotations
+import logging
+import time
 
 import asyncio
 import json
@@ -137,6 +139,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class SessionRuntimeState:
@@ -164,7 +168,7 @@ class SessionRuntimeState:
 
     async def initialize(self) -> None:
         async with self._lock:
-            self._persist_locked()
+            await asyncio.to_thread(self._persist_locked)
 
     async def add_message(
         self,
@@ -191,7 +195,7 @@ class SessionRuntimeState:
                 }
             )
 
-            self._persist_locked()
+            await asyncio.to_thread(self._persist_locked)
 
     async def set_realtime(
         self,
@@ -207,7 +211,7 @@ class SessionRuntimeState:
                 "updated_at": self._now(),
             }
 
-            self._persist_locked()
+            await asyncio.to_thread(self._persist_locked)
 
     def _persist_locked(self) -> None:
 
@@ -241,7 +245,16 @@ class SessionRuntimeState:
                 handle.fileno()
             )
 
-        os.replace(
-            temp_path,
-            self.path,
-        )
+        for attempt in range(5):
+            try:
+                os.replace(temp_path, self.path)
+                return
+
+            except PermissionError:
+                if attempt == 4:
+                    logger.exception(
+                        "Runtime state persistence failed after retries"
+                    )
+                    raise
+
+                time.sleep(0.01 * (2 ** attempt))
